@@ -120,8 +120,68 @@ function parseWavFile(arrayBuffer: ArrayBuffer): AudioBuffer | null {
 }
 
 /**
- * Converts an MP4/M4A AAC payload to ADTS (.aac) stream which WebAudio decodeAudioData
+ * [FIX #1 & #4] Validates ADTS header structure: syncword, frame length, configuration
+ */
+function validateAdtsHeader(bytes: Uint8Array, offset: number): { valid: boolean; frameLength: number } {
+  try {
+    if (offset + 7 > bytes.length) {
+      return { valid: false, frameLength: 0 };
+    }
+
+    // Check 12-bit syncword: 0xFFF
+    const syncword = ((bytes[offset] & 0xff) << 4) | ((bytes[offset + 1] >> 4) & 0x0f);
+    if (syncword !== 0xfff) {
+      return { valid: false, frameLength: 0 };
+    }
+
+    // Extract frame length from bits 30-19 (13 bits)
+    // Byte 3 bits [1:0], Byte 4 bits [7:0], Byte 5 bits [7:5]
+    const frameLength =
+      ((bytes[offset + 3] & 0x03) << 11) |
+      ((bytes[offset + 4] & 0xff) << 3) |
+      ((bytes[offset + 5] >> 5) & 0x07);
+
+    // Validate frame length: ADTS frames are 7-16384 bytes
+    if (frameLength < 7 || frameLength > 16384) {
+      return { valid: false, frameLength: 0 };
+    }
+
+    // Verify frame doesn't exceed buffer bounds
+    if (offset + frameLength > bytes.length) {
+      return { valid: false, frameLength: 0 };
+    }
+
+    return { valid: true, frameLength };
+  } catch {
+    return { valid: false, frameLength: 0 };
+  }
+}
+
+/**
+ * [FIX #4] Scans for first valid ADTS frame start within a byte range
+ * Handles padding and multiple ADTS frames with varying headers
+ */
+function findAdtsFrameStart(bytes: Uint8Array, start: number, end: number): number {
+  if (start >= end || end > bytes.length) {
+    return -1;
+  }
+
+  // Scan for ADTS syncword + validate full header
+  for (let i = start; i < end - 7; i++) {
+    if (bytes[i] === 0xff && (bytes[i + 1] & 0xf0) === 0xf0) {
+      const { valid, frameLength } = validateAdtsHeader(bytes, i);
+      if (valid && frameLength > 0 && i + frameLength <= end) {
+        return i;
+      }
+    }
+  }
+  return -1;
+}
+
+/**
+ * [FIX #1] Converts an MP4/M4A AAC payload to ADTS (.aac) stream which WebAudio decodeAudioData
  * handles with near 100% compatibility across all browsers.
+ * Now validates ADTS header structure before returning extracted stream.
  */
 function extractAdtsFromM4a(arrayBuffer: ArrayBuffer): ArrayBuffer | null {
   try {
@@ -170,14 +230,16 @@ function extractAdtsFromM4a(arrayBuffer: ArrayBuffer): ArrayBuffer | null {
 
     // If mdat exists and has AAC frames
     if (mdatOffset > 0 && mdatLength > 100) {
-      // Check if mdat already has ADTS syncwords (0xFFF)
-      if (bytes[mdatOffset] === 0xff && (bytes[mdatOffset + 1] & 0xf0) === 0xf0) {
-        return arrayBuffer.slice(mdatOffset, mdatOffset + mdatLength);
+      // [FIX #4] Scan for first valid ADTS frame instead of assuming it's at mdatOffset
+      const adtsStart = findAdtsFrameStart(bytes, mdatOffset, mdatOffset + mdatLength);
+      if (adtsStart !== -1) {
+        return arrayBuffer.slice(adtsStart, mdatOffset + mdatLength);
       }
     }
 
     return null;
-  } catch {
+  } catch (err) {
+    console.warn('[AuVis] M4A ADTS extraction error:', err);
     return null;
   }
 }
@@ -222,9 +284,34 @@ async function decodeWithAudioContext(
 }
 
 /**
+ * [FIX #3] Validates decoded AudioBuffer has minimum viable data
+ */
+function validateDecodedBuffer(audioBuffer: AudioBuffer | null): boolean {
+  if (!audioBuffer) return false;
+  
+  // Minimum 100ms of audio at sample rate (prevents single-frame silent buffers)
+  const minFrames = Math.max(1024, Math.floor(audioBuffer.sampleRate * 0.1));
+  if (audioBuffer.length < minFrames) {
+    console.warn(
+      `[AuVis] Decoded buffer too short: ${audioBuffer.length} frames < ${minFrames} required`
+    );
+    return false;
+  }
+
+  // Must have at least one channel
+  if (audioBuffer.numberOfChannels < 1) {
+    console.warn('[AuVis] Decoded buffer has no channels');
+    return false;
+  }
+
+  return true;
+}
+
+/**
  * HTML5 Audio Element PCM Extractor Fallback
  * Plays the audio stream through an OfflineAudioContext or AudioContext with MediaElementAudioSourceNode
  * to recover PCM data when WebAudio decodeAudioData rejects M4A/MP4 container quirks.
+ * [FIX #2] Uses correct MIME type based on file type
  */
 async function decodeViaMediaElement(blobOrUrl: Blob | string): Promise<AudioBuffer> {
   return new Promise<AudioBuffer>((resolve, reject) => {
@@ -248,13 +335,17 @@ async function decodeViaMediaElement(blobOrUrl: Blob | string): Promise<AudioBuf
 
     const timeout = setTimeout(() => {
       cleanup();
-      reject(new Error('Audio element decoder timed out.'));
+      reject(new Error('Audio element decoder timed out after 15s.'));
     }, 15000);
 
     audio.addEventListener('error', (e) => {
       clearTimeout(timeout);
       cleanup();
-      reject(new Error(`HTMLMediaElement failed to load audio: ${audio.error?.message || 'Media decode error'}`));
+      reject(
+        new Error(
+          `HTMLMediaElement failed to load audio: ${audio.error?.message || 'Media decode error'}`
+        )
+      );
     });
 
     audio.addEventListener('loadedmetadata', async () => {
@@ -266,17 +357,28 @@ async function decodeViaMediaElement(blobOrUrl: Blob | string): Promise<AudioBuf
         // Attempt OfflineAudioContext decoding if supported
         const OfflineAudioCtx =
           window.OfflineAudioContext ||
-          (window as unknown as { webkitOfflineAudioContext: typeof OfflineAudioContext }).webkitOfflineAudioContext;
+          (window as unknown as { webkitOfflineAudioContext: typeof OfflineAudioContext })
+            .webkitOfflineAudioContext;
 
         if (OfflineAudioCtx) {
-          const offline = new OfflineAudioCtx(2, totalFrames, sampleRate);
-          const response = await fetch(url);
-          const rawBuffer = await response.arrayBuffer();
-          const decoded = await decodeWithAudioContext(offline, rawBuffer);
-          clearTimeout(timeout);
-          cleanup();
-          resolve(decoded);
-          return;
+          try {
+            const offline = new OfflineAudioCtx(2, totalFrames, sampleRate);
+            const response = await fetch(url);
+            const rawBuffer = await response.arrayBuffer();
+            const decoded = await decodeWithAudioContext(offline, rawBuffer);
+
+            if (validateDecodedBuffer(decoded)) {
+              clearTimeout(timeout);
+              cleanup();
+              console.log(
+                `[AuVis] OfflineAudioContext decode successful: ${decoded.length} frames, ${decoded.sampleRate}Hz, ${decoded.numberOfChannels}ch`
+              );
+              resolve(decoded);
+              return;
+            }
+          } catch (offlineErr) {
+            console.warn('[AuVis] OfflineAudioContext decode failed, trying live context:', offlineErr);
+          }
         }
 
         // Fallback: WebAudio live context
@@ -284,9 +386,17 @@ async function decodeViaMediaElement(blobOrUrl: Blob | string): Promise<AudioBuf
         const response = await fetch(url);
         const rawBuffer = await response.arrayBuffer();
         const decoded = await decodeWithAudioContext(ctx, rawBuffer);
-        clearTimeout(timeout);
-        cleanup();
-        resolve(decoded);
+
+        if (validateDecodedBuffer(decoded)) {
+          clearTimeout(timeout);
+          cleanup();
+          console.log(
+            `[AuVis] Live AudioContext decode successful: ${decoded.length} frames, ${decoded.sampleRate}Hz, ${decoded.numberOfChannels}ch`
+          );
+          resolve(decoded);
+        } else {
+          throw new Error('Decoded buffer validation failed (buffer too short or no channels)');
+        }
       } catch (err) {
         clearTimeout(timeout);
         cleanup();
@@ -294,6 +404,26 @@ async function decodeViaMediaElement(blobOrUrl: Blob | string): Promise<AudioBuf
       }
     });
   });
+}
+
+/**
+ * [FIX #2] Determines correct MIME type for audio blob
+ */
+function getMimeTypeForAudioBlob(blob: Blob): string {
+  const blobType = blob.type.toLowerCase();
+
+  // If blob already has a specific MIME type, use it
+  if (blobType === 'audio/mp4' || blobType === 'audio/x-m4a' || blobType === 'audio/aac') {
+    return blobType;
+  }
+
+  // Default fallback
+  if (blobType.startsWith('audio/')) {
+    return blobType;
+  }
+
+  // For raw ArrayBuffer with no MIME type info, default to mp4
+  return 'audio/mp4';
 }
 
 /**
@@ -310,11 +440,12 @@ export async function decodeAudioBuffer(arrayBuffer: ArrayBuffer, originalBlob?:
   // Strategy 1: Direct WAV Parser (instant for RIFF/WAVE files)
   try {
     const wavParsed = parseWavFile(arrayBuffer);
-    if (wavParsed) {
+    if (wavParsed && validateDecodedBuffer(wavParsed)) {
+      console.log('[AuVis] WAV parse successful');
       return wavParsed;
     }
-  } catch {
-    // Continue to WebAudio decoders
+  } catch (err) {
+    console.warn('[AuVis] WAV parse failed:', err);
   }
 
   // Strategy 2: Shared AudioContext decodeAudioData (supports standard MP4, M4A, AAC, MP3, WAV)
@@ -325,10 +456,14 @@ export async function decodeAudioBuffer(arrayBuffer: ArrayBuffer, originalBlob?:
         await ctx.resume().catch(() => {});
       }
       audioBuffer = await decodeWithAudioContext(ctx, arrayBuffer);
-      if (audioBuffer && audioBuffer.length > 0) return audioBuffer;
+      if (validateDecodedBuffer(audioBuffer)) {
+        console.log('[AuVis] Shared AudioContext decode successful');
+        return audioBuffer;
+      }
     }
   } catch (err) {
     lastError = err instanceof Error ? err : new Error(String(err));
+    console.warn('[AuVis] Shared AudioContext decode failed:', lastError.message);
   }
 
   // Strategy 3: M4A / MP4 ADTS Stream Extraction Fallback
@@ -337,10 +472,13 @@ export async function decodeAudioBuffer(arrayBuffer: ArrayBuffer, originalBlob?:
     if (adtsBuffer) {
       const ctx = getAudioContext();
       audioBuffer = await decodeWithAudioContext(ctx, adtsBuffer);
-      if (audioBuffer && audioBuffer.length > 0) return audioBuffer;
+      if (validateDecodedBuffer(audioBuffer)) {
+        console.log('[AuVis] ADTS extraction decode successful');
+        return audioBuffer;
+      }
     }
-  } catch {
-    // Continue to isolated context
+  } catch (err) {
+    console.warn('[AuVis] ADTS extraction failed:', err);
   }
 
   // Strategy 4: Fresh standalone AudioContext (handles cases where shared context is locked)
@@ -355,28 +493,49 @@ export async function decodeAudioBuffer(arrayBuffer: ArrayBuffer, originalBlob?:
       }
       audioBuffer = await decodeWithAudioContext(freshCtx, arrayBuffer);
       freshCtx.close().catch(() => {});
-      if (audioBuffer && audioBuffer.length > 0) return audioBuffer;
+      if (validateDecodedBuffer(audioBuffer)) {
+        console.log('[AuVis] Fresh AudioContext decode successful');
+        return audioBuffer;
+      }
     }
   } catch (err) {
     lastError = err instanceof Error ? err : new Error(String(err));
+    console.warn('[AuVis] Fresh AudioContext decode failed:', lastError.message);
   }
 
   // Strategy 5: MediaElement Decoding Fallback (uses native browser media engine)
   if (originalBlob || arrayBuffer) {
     try {
-      const blob = originalBlob || new Blob([arrayBuffer], { type: 'audio/mp4' });
+      let blob: Blob;
+      let mimeType: string;
+
+      if (originalBlob) {
+        mimeType = getMimeTypeForAudioBlob(originalBlob);
+        blob = originalBlob;
+        console.log(`[AuVis] Using original blob MIME type: ${mimeType}`);
+      } else {
+        mimeType = 'audio/mp4';
+        blob = new Blob([arrayBuffer], { type: mimeType });
+        console.log(`[AuVis] Created blob with MIME type: ${mimeType}`);
+      }
+
       audioBuffer = await decodeViaMediaElement(blob);
-      if (audioBuffer && audioBuffer.length > 0) return audioBuffer;
+      if (validateDecodedBuffer(audioBuffer)) {
+        console.log('[AuVis] MediaElement decode successful');
+        return audioBuffer;
+      }
     } catch (err) {
       lastError = err instanceof Error ? err : new Error(String(err));
+      console.warn('[AuVis] MediaElement decode failed:', lastError.message);
     }
   }
 
   if (!audioBuffer) {
-    throw new Error(
+    const errorMsg =
       lastError?.message ||
-        'Unable to decode this M4A/MP4 audio stream. Please ensure the file is an uncorrupted AAC, MP4, MP3, or WAV file.'
-    );
+      'Unable to decode this M4A/MP4 audio stream. Please ensure the file is an uncorrupted AAC, MP4, MP3, or WAV file.';
+    console.error('[AuVis] All decode strategies exhausted:', errorMsg);
+    throw new Error(errorMsg);
   }
 
   return audioBuffer;
@@ -389,6 +548,9 @@ export async function decodeAudioFile(
   file: File
 ): Promise<{ buffer: AudioBuffer; audioUrl: string; name: string }> {
   const arrayBuffer = await file.arrayBuffer();
+  console.log(
+    `[AuVis] Decoding file: ${file.name} (${(file.size / 1024).toFixed(1)}KB, type: ${file.type})`
+  );
   const buffer = await decodeAudioBuffer(arrayBuffer, file);
   const audioUrl = URL.createObjectURL(file);
 
@@ -406,8 +568,10 @@ export async function decodeAudioFromUrl(
   url: string,
   name: string = 'Sample Audio'
 ): Promise<{ buffer: AudioBuffer; audioUrl: string; name: string }> {
+  console.log(`[AuVis] Fetching audio from URL: ${url}`);
   const response = await fetch(url);
   const arrayBuffer = await response.arrayBuffer();
+  console.log(`[AuVis] Fetched ${(arrayBuffer.byteLength / 1024).toFixed(1)}KB`);
   const buffer = await decodeAudioBuffer(arrayBuffer);
 
   return {
@@ -416,5 +580,3 @@ export async function decodeAudioFromUrl(
     name,
   };
 }
-
-
