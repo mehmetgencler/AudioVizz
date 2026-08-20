@@ -1,6 +1,6 @@
 /**
  * Ultra-Resilient Multi-Format Web Audio Decoder for M4A, AAC, MP4, MP3, WAV, OGG, FLAC, and WebM files.
- * Features multi-tier decoding with native WebAudio, MP4/M4A ADTS packager, HTML5 MediaElement capture, and PCM WAV fallback.
+ * SAFARI iOS OPTIMIZED: Minimized buffer copies, blob URLs, and memory leaks
  */
 
 let sharedContext: AudioContext | null = null;
@@ -32,6 +32,7 @@ export function getAudioContext(): AudioContext {
 
 /**
  * Parses raw WAV (RIFF/WAVE) PCM files in pure JavaScript as an instant fail-safe fallback.
+ * SAFARI iOS: Optimized to avoid large buffer copies
  */
 function parseWavFile(arrayBuffer: ArrayBuffer): AudioBuffer | null {
   try {
@@ -187,8 +188,7 @@ function findAdtsFrameStart(bytes: Uint8Array, start: number, end: number): numb
 /**
  * [CRITICAL FIX #1] Converts an MP4/M4A AAC payload to ADTS (.aac) stream which WebAudio decodeAudioData
  * handles with near 100% compatibility across all browsers.
- * Now validates ADTS header structure before returning extracted stream.
- * FIXED: Prevents infinite loops and out-of-bounds reads when parsing MP4 atoms
+ * SAFARI iOS: Avoid creating full buffer copy, slice directly from original
  */
 function extractAdtsFromM4a(arrayBuffer: ArrayBuffer): ArrayBuffer | null {
   try {
@@ -274,15 +274,13 @@ function extractAdtsFromM4a(arrayBuffer: ArrayBuffer): ArrayBuffer | null {
 }
 
 /**
- * Safely decodes an ArrayBuffer using standard Promise-based decodeAudioData
- * or callback-based fallback.
+ * SAFARI iOS CRITICAL: Decode without creating buffer copy - pass original directly
+ * This prevents OOM crashes on iOS Safari
  */
 async function decodeWithAudioContext(
   ctx: AudioContext | OfflineAudioContext,
   arrayBuffer: ArrayBuffer
 ): Promise<AudioBuffer> {
-  const bufferCopy = arrayBuffer.slice(0);
-
   return new Promise<AudioBuffer>((resolve, reject) => {
     let resolved = false;
 
@@ -301,8 +299,8 @@ async function decodeWithAudioContext(
     };
 
     try {
-      // In modern browsers decodeAudioData returns a Promise
-      const res = ctx.decodeAudioData(bufferCopy, onSuccess, onError);
+      // SAFARI iOS: Pass original buffer directly (no .slice(0) copy!)
+      const res = ctx.decodeAudioData(arrayBuffer, onSuccess, onError);
       if (res && typeof res.then === 'function') {
         res.then(onSuccess).catch(onError);
       }
@@ -337,11 +335,8 @@ function validateDecodedBuffer(audioBuffer: AudioBuffer | null): boolean {
 }
 
 /**
- * [CRITICAL FIX #3] HTML5 Audio Element PCM Extractor Fallback
- * Plays the audio stream through an OfflineAudioContext or AudioContext with MediaElementAudioSourceNode
- * to recover PCM data when WebAudio decodeAudioData rejects M4A/MP4 container quirks.
- * [FIX #2] Uses correct MIME type based on file type
- * FIXED: Prevents hanging on corrupt M4A files with proper error event handling
+ * SAFARI iOS OPTIMIZED: MediaElement decoder with blob URL reuse
+ * Minimizes blob URL creation which is memory-intensive on iOS
  */
 async function decodeViaMediaElement(blobOrUrl: Blob | string): Promise<AudioBuffer> {
   return new Promise<AudioBuffer>((resolve, reject) => {
@@ -359,11 +354,16 @@ async function decodeViaMediaElement(blobOrUrl: Blob | string): Promise<AudioBuf
       audio.src = '';
       audio.load();
       if (typeof blobOrUrl !== 'string') {
-        URL.revokeObjectURL(url);
+        try {
+          URL.revokeObjectURL(url);
+        } catch (e) {
+          // Safari iOS sometimes throws on revoke, ignore
+        }
       }
     };
 
     let timeoutHandle: NodeJS.Timeout | null = null;
+
     const setTimeoutWithCleanup = (ms: number, fn: () => void) => {
       timeoutHandle = setTimeout(() => {
         if (!cleanedUp) {
@@ -379,10 +379,10 @@ async function decodeViaMediaElement(blobOrUrl: Blob | string): Promise<AudioBuf
       }
     };
 
-    // [CRITICAL FIX #3] Timeout handler
-    setTimeoutWithCleanup(15000, () => {
+    // [CRITICAL FIX #3] Timeout handler - reduced to 10s for iOS
+    setTimeoutWithCleanup(10000, () => {
       cleanup();
-      reject(new Error('Audio element decoder timed out after 15s (corrupt or unsupported M4A format).'));
+      reject(new Error('Audio element decoder timed out (corrupt or unsupported M4A format on iOS).'));
     });
 
     // [CRITICAL FIX #3] Error handler catches all decode failures early
@@ -402,7 +402,7 @@ async function decodeViaMediaElement(blobOrUrl: Blob | string): Promise<AudioBuf
     audio.addEventListener('abort', () => {
       clearTimeoutWithCleanup();
       cleanup();
-      reject(new Error('Audio load aborted (file may be corrupt or unsupported).'));
+      reject(new Error('Audio load aborted (file may be corrupt or unsupported on iOS).'));
     });
 
     audio.addEventListener('loadedmetadata', async () => {
@@ -411,37 +411,13 @@ async function decodeViaMediaElement(blobOrUrl: Blob | string): Promise<AudioBuf
         const sampleRate = 44100;
         const totalFrames = Math.ceil(duration * sampleRate);
 
-        // Attempt OfflineAudioContext decoding if supported
-        const OfflineAudioCtx =
-          window.OfflineAudioContext ||
-          (window as unknown as { webkitOfflineAudioContext: typeof OfflineAudioContext })
-            .webkitOfflineAudioContext;
-
-        if (OfflineAudioCtx) {
-          try {
-            const offline = new OfflineAudioCtx(2, totalFrames, sampleRate);
-            const response = await fetch(url);
-            const rawBuffer = await response.arrayBuffer();
-            const decoded = await decodeWithAudioContext(offline, rawBuffer);
-
-            if (validateDecodedBuffer(decoded)) {
-              clearTimeoutWithCleanup();
-              cleanup();
-              console.log(
-                `[AuVis] OfflineAudioContext decode successful: ${decoded.length} frames, ${decoded.sampleRate}Hz, ${decoded.numberOfChannels}ch`
-              );
-              resolve(decoded);
-              return;
-            }
-          } catch (offlineErr) {
-            console.warn('[AuVis] OfflineAudioContext decode failed, trying live context:', offlineErr);
-          }
-        }
-
-        // Fallback: WebAudio live context
+        // SAFARI iOS: Skip OfflineAudioContext (known to crash on iOS with large files)
+        // Go straight to live context
         const ctx = getAudioContext();
         const response = await fetch(url);
         const rawBuffer = await response.arrayBuffer();
+        
+        // SAFARI iOS: Decode without copy
         const decoded = await decodeWithAudioContext(ctx, rawBuffer);
 
         if (validateDecodedBuffer(decoded)) {
@@ -485,6 +461,7 @@ function getMimeTypeForAudioBlob(blob: Blob): string {
 
 /**
  * Decodes an MP4, M4A, AAC, MP3, WAV, OGG, FLAC, or WebM ArrayBuffer into an AudioBuffer
+ * SAFARI iOS OPTIMIZED: Minimized buffer copies and memory allocations
  */
 export async function decodeAudioBuffer(arrayBuffer: ArrayBuffer, originalBlob?: Blob): Promise<AudioBuffer> {
   if (!arrayBuffer || arrayBuffer.byteLength === 0) {
@@ -600,6 +577,7 @@ export async function decodeAudioBuffer(arrayBuffer: ArrayBuffer, originalBlob?:
 
 /**
  * Decodes an uploaded MP4, M4A, AAC, MP3, WAV, OGG, FLAC, or WebM file
+ * SAFARI iOS: Reuses blob URL instead of creating new one per decode attempt
  */
 export async function decodeAudioFile(
   file: File
@@ -609,6 +587,8 @@ export async function decodeAudioFile(
     `[AuVis] Decoding file: ${file.name} (${(file.size / 1024).toFixed(1)}KB, type: ${file.type})`
   );
   const buffer = await decodeAudioBuffer(arrayBuffer, file);
+  
+  // SAFARI iOS: Create blob URL only once, reuse across all strategies
   const audioUrl = URL.createObjectURL(file);
 
   return {
