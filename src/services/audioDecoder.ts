@@ -21,7 +21,13 @@ export function getAudioContext(): AudioContext {
   } catch (err) {
     console.warn('[AuVis] AudioContext creation warning:', err);
   }
-  return sharedContext!;
+  
+  // CRITICAL FIX: Ensure we never return null
+  if (!sharedContext) {
+    throw new Error('AudioContext is not available in this browser. WebAudio API required.');
+  }
+  
+  return sharedContext;
 }
 
 /**
@@ -179,9 +185,10 @@ function findAdtsFrameStart(bytes: Uint8Array, start: number, end: number): numb
 }
 
 /**
- * [FIX #1] Converts an MP4/M4A AAC payload to ADTS (.aac) stream which WebAudio decodeAudioData
+ * [CRITICAL FIX #1] Converts an MP4/M4A AAC payload to ADTS (.aac) stream which WebAudio decodeAudioData
  * handles with near 100% compatibility across all browsers.
  * Now validates ADTS header structure before returning extracted stream.
+ * FIXED: Prevents infinite loops and out-of-bounds reads when parsing MP4 atoms
  */
 function extractAdtsFromM4a(arrayBuffer: ArrayBuffer): ArrayBuffer | null {
   try {
@@ -203,14 +210,31 @@ function extractAdtsFromM4a(arrayBuffer: ArrayBuffer): ArrayBuffer | null {
     }
     if (!isMp4) return null;
 
-    // Locate mdat atom
+    // [CRITICAL FIX #1] Locate mdat atom with strict bounds checking
     let mdatOffset = -1;
     let mdatLength = 0;
     let offset = 0;
     const view = new DataView(arrayBuffer);
+    const maxAtoms = 1000; // Prevent infinite loops
+    let atomCount = 0;
 
-    while (offset < bytes.length - 8) {
+    while (offset < bytes.length - 8 && atomCount < maxAtoms) {
+      atomCount++;
+      
+      // CRITICAL: Validate size field is within bounds
+      if (offset + 4 > bytes.length) break;
+      
       const size = view.getUint32(offset, false);
+      
+      // [CRITICAL FIX #1] Size validation: must be >= 8 bytes (atom header), and not absurdly large
+      if (size < 8 || size > bytes.length - offset) {
+        console.warn(`[AuVis] Invalid atom size at offset ${offset}: ${size}`);
+        break;
+      }
+      
+      // Validate type field is readable
+      if (offset + 8 > bytes.length) break;
+      
       const type = String.fromCharCode(
         bytes[offset + 4],
         bytes[offset + 5],
@@ -220,18 +244,23 @@ function extractAdtsFromM4a(arrayBuffer: ArrayBuffer): ArrayBuffer | null {
 
       if (type === 'mdat') {
         mdatOffset = offset + 8;
-        mdatLength = size === 1 ? view.getUint32(offset + 12, false) : size - 8;
+        // Handle extended size format (size == 1 means actual size in next 8 bytes)
+        mdatLength = size === 1 ? (offset + 16 <= bytes.length ? view.getUint32(offset + 12, false) : size - 8) : size - 8;
+        
+        // Validate mdat bounds
+        if (mdatOffset + mdatLength > bytes.length) {
+          mdatLength = bytes.length - mdatOffset;
+        }
         break;
       }
 
-      if (size <= 0) break;
       offset += size;
     }
 
     // If mdat exists and has AAC frames
     if (mdatOffset > 0 && mdatLength > 100) {
       // [FIX #4] Scan for first valid ADTS frame instead of assuming it's at mdatOffset
-      const adtsStart = findAdtsFrameStart(bytes, mdatOffset, mdatOffset + mdatLength);
+      const adtsStart = findAdtsFrameStart(bytes, mdatOffset, Math.min(mdatOffset + mdatLength, bytes.length));
       if (adtsStart !== -1) {
         return arrayBuffer.slice(adtsStart, mdatOffset + mdatLength);
       }
@@ -308,10 +337,11 @@ function validateDecodedBuffer(audioBuffer: AudioBuffer | null): boolean {
 }
 
 /**
- * HTML5 Audio Element PCM Extractor Fallback
+ * [CRITICAL FIX #3] HTML5 Audio Element PCM Extractor Fallback
  * Plays the audio stream through an OfflineAudioContext or AudioContext with MediaElementAudioSourceNode
  * to recover PCM data when WebAudio decodeAudioData rejects M4A/MP4 container quirks.
  * [FIX #2] Uses correct MIME type based on file type
+ * FIXED: Prevents hanging on corrupt M4A files with proper error event handling
  */
 async function decodeViaMediaElement(blobOrUrl: Blob | string): Promise<AudioBuffer> {
   return new Promise<AudioBuffer>((resolve, reject) => {
@@ -333,19 +363,46 @@ async function decodeViaMediaElement(blobOrUrl: Blob | string): Promise<AudioBuf
       }
     };
 
-    const timeout = setTimeout(() => {
-      cleanup();
-      reject(new Error('Audio element decoder timed out after 15s.'));
-    }, 15000);
+    let timeoutHandle: NodeJS.Timeout | null = null;
+    const setTimeoutWithCleanup = (ms: number, fn: () => void) => {
+      timeoutHandle = setTimeout(() => {
+        if (!cleanedUp) {
+          fn();
+        }
+      }, ms);
+    };
 
-    audio.addEventListener('error', (e) => {
-      clearTimeout(timeout);
+    const clearTimeoutWithCleanup = () => {
+      if (timeoutHandle) {
+        clearTimeout(timeoutHandle);
+        timeoutHandle = null;
+      }
+    };
+
+    // [CRITICAL FIX #3] Timeout handler
+    setTimeoutWithCleanup(15000, () => {
       cleanup();
+      reject(new Error('Audio element decoder timed out after 15s (corrupt or unsupported M4A format).'));
+    });
+
+    // [CRITICAL FIX #3] Error handler catches all decode failures early
+    audio.addEventListener('error', (e) => {
+      clearTimeoutWithCleanup();
+      cleanup();
+      const errorCode = audio.error?.code || 'UNKNOWN';
+      const errorMsg = audio.error?.message || 'Media decode error';
       reject(
         new Error(
-          `HTMLMediaElement failed to load audio: ${audio.error?.message || 'Media decode error'}`
+          `HTMLMediaElement failed to load audio (error ${errorCode}): ${errorMsg}`
         )
       );
+    });
+
+    // [CRITICAL FIX #3] Abort handler for when browser stops loading
+    audio.addEventListener('abort', () => {
+      clearTimeoutWithCleanup();
+      cleanup();
+      reject(new Error('Audio load aborted (file may be corrupt or unsupported).'));
     });
 
     audio.addEventListener('loadedmetadata', async () => {
@@ -368,7 +425,7 @@ async function decodeViaMediaElement(blobOrUrl: Blob | string): Promise<AudioBuf
             const decoded = await decodeWithAudioContext(offline, rawBuffer);
 
             if (validateDecodedBuffer(decoded)) {
-              clearTimeout(timeout);
+              clearTimeoutWithCleanup();
               cleanup();
               console.log(
                 `[AuVis] OfflineAudioContext decode successful: ${decoded.length} frames, ${decoded.sampleRate}Hz, ${decoded.numberOfChannels}ch`
@@ -388,7 +445,7 @@ async function decodeViaMediaElement(blobOrUrl: Blob | string): Promise<AudioBuf
         const decoded = await decodeWithAudioContext(ctx, rawBuffer);
 
         if (validateDecodedBuffer(decoded)) {
-          clearTimeout(timeout);
+          clearTimeoutWithCleanup();
           cleanup();
           console.log(
             `[AuVis] Live AudioContext decode successful: ${decoded.length} frames, ${decoded.sampleRate}Hz, ${decoded.numberOfChannels}ch`
@@ -398,7 +455,7 @@ async function decodeViaMediaElement(blobOrUrl: Blob | string): Promise<AudioBuf
           throw new Error('Decoded buffer validation failed (buffer too short or no channels)');
         }
       } catch (err) {
-        clearTimeout(timeout);
+        clearTimeoutWithCleanup();
         cleanup();
         reject(err instanceof Error ? err : new Error(String(err)));
       }
