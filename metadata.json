@@ -1,0 +1,6 @@
+{
+  "name": "Audio Physics Video Generator",
+  "description": "Visualizes audio frequencies on a black background with expanding circles (1 center for sub bass, 2-6 symmetrical for higher bands) and mathematical intersection color mixing with MP4 export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
