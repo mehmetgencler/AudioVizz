@@ -207,12 +207,15 @@ export class DeterministicRenderer {
           right = mid - 1;
         }
       }
+      frame = Math.max(0, Math.min(this.times.length - 1, frame));
       for (let b = 0; b < numBands; b++) {
-        energies.push(this.bandEnergies[b]?.[frame] || 0);
+        const bEnergyArray = this.bandEnergies[b];
+        const val = (bEnergyArray && frame < bEnergyArray.length) ? (bEnergyArray[frame] || 0) : 0;
+        energies.push(val);
       }
     } else {
       for (let b = 0; b < numBands; b++) {
-        energies.push(triggerDecays[b] * 0.75);
+        energies.push((triggerDecays[b] || 0) * 0.75);
       }
     }
 

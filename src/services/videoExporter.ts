@@ -23,6 +23,7 @@ export interface ExportOptions {
   engine?: ExportEngine;
   videoBitrate?: number;
   audioBitrate?: number;
+  durationLimit?: number;
   lifetimes?: number[];
   pattern?: SymmetryPattern;
   colors?: string[];
@@ -44,8 +45,11 @@ interface CodecConfig {
  * Resamples planar audio channels to a target sample rate (e.g. 48kHz for Opus)
  */
 function resampleChannel(source: Float32Array, srcRate: number, targetRate: number): Float32Array {
-  if (srcRate === targetRate) return source;
-  const targetLength = Math.round((source.length * targetRate) / srcRate);
+  if (!source || source.length === 0) return new Float32Array(0);
+  if (srcRate === targetRate) {
+    return new Float32Array(source); // Clone to protect against detached buffer mutation
+  }
+  const targetLength = Math.max(1, Math.round((source.length * targetRate) / srcRate));
   const result = new Float32Array(targetLength);
   const ratio = srcRate / targetRate;
   for (let i = 0; i < targetLength; i++) {
@@ -53,7 +57,9 @@ function resampleChannel(source: Float32Array, srcRate: number, targetRate: numb
     const i0 = Math.floor(srcIndex);
     const i1 = Math.min(i0 + 1, source.length - 1);
     const frac = srcIndex - i0;
-    result[i] = source[i0] * (1 - frac) + source[i1] * frac;
+    const s0 = source[i0] || 0;
+    const s1 = source[i1] || 0;
+    result[i] = s0 * (1 - frac) + s1 * frac;
   }
   return result;
 }
@@ -213,13 +219,11 @@ export async function exportPhysicsVideoMP4(options: ExportOptions): Promise<Blo
   const {
     audioBuffer,
     events,
-    fps = 60,
+    fps = 30,
     width = 1280,
     height = 720,
-    quality = 'standard',
-    engine = 'auto',
     videoBitrate: customVideoBitrate,
-    audioBitrate: customAudioBitrate,
+    durationLimit,
     lifetimes,
     pattern = 'linear',
     colors,
@@ -236,7 +240,7 @@ export async function exportPhysicsVideoMP4(options: ExportOptions): Promise<Blo
   };
 
   // Activate Wake Lock and Background Keep-Alive
-  backgroundWakeLock.activate('Rendering Visualizer WebM...');
+  backgroundWakeLock.activate('Rendering Visualizer Video...');
 
   const onProgress = (p: ExportProgress) => {
     backgroundWakeLock.updateProgress(p.percent, p.currentFrame, p.totalFrames);
@@ -244,30 +248,17 @@ export async function exportPhysicsVideoMP4(options: ExportOptions): Promise<Blo
   };
 
   try {
-    let targetVideoBitrate = customVideoBitrate;
-    let targetAudioBitrate = customAudioBitrate;
-
-    if (!targetVideoBitrate) {
-      if (quality === 'small') {
-        targetVideoBitrate = 1_500_000;
-      } else if (quality === 'high') {
-        targetVideoBitrate = 7_500_000;
-      } else {
-        targetVideoBitrate = 3_800_000;
-      }
-    }
-
-    if (!targetAudioBitrate) {
-      targetAudioBitrate = 192_000;
-    }
-
+    const targetVideoBitrate = customVideoBitrate || 1_300_000;
     const safeWidth = width % 2 === 0 ? width : width - 1;
     const safeHeight = height % 2 === 0 ? height : height - 1;
-    const exactDuration = Math.max(0.1, audioBuffer.duration);
+    const exactDuration = Math.max(
+      0.1,
+      durationLimit && durationLimit > 0 ? Math.min(audioBuffer.duration, durationLimit) : audioBuffer.duration
+    );
     const totalFrames = Math.max(1, Math.round(exactDuration * fps));
 
     log(
-      `Starting WebM video export (${safeWidth}x${safeHeight} @ ${fps}fps, Duration: ${exactDuration.toFixed(2)}s, Audio channels: ${audioBuffer.numberOfChannels}, Audio sampleRate: ${audioBuffer.sampleRate}Hz)`,
+      `Starting Direct Web Audio Media export (${safeWidth}x${safeHeight} @ ${fps}fps, Duration: ${exactDuration.toFixed(2)}s, Audio: ${audioBuffer.sampleRate}Hz, Safari/Universal Profile)`,
       'info'
     );
 
@@ -294,58 +285,13 @@ export async function exportPhysicsVideoMP4(options: ExportOptions): Promise<Blo
     const ctx = canvas.getContext('2d', { alpha: false });
     if (!ctx) throw new Error('Could not create 2D canvas context');
 
-    if (engine !== 'recorder') {
-      let codecConfig: CodecConfig | null = null;
-      try {
-        codecConfig = await findSupportedWebCodecs(
-          safeWidth,
-          safeHeight,
-          fps,
-          targetVideoBitrate,
-          targetAudioBitrate,
-          log
-        );
-      } catch (probeErr: any) {
-        log(`WebCodecs codec probing failed: ${probeErr?.message || probeErr}`, 'warn');
-      }
-
-      if (codecConfig) {
-        try {
-          const resultBlob = await exportWithWebCodecs({
-            canvas,
-            ctx,
-            renderer,
-            audioBuffer,
-            fps,
-            totalFrames,
-            width: safeWidth,
-            height: safeHeight,
-            videoBitrate: targetVideoBitrate,
-            audioBitrate: targetAudioBitrate,
-            codecConfig,
-            onProgress,
-            onLog: log,
-          });
-          return resultBlob;
-        } catch (err: any) {
-          log(
-            `WebCodecs export failed (${err?.message || err}). Failing over to Direct Web Audio MediaRecorder...`,
-            'warn'
-          );
-        }
-      } else {
-        log('WebCodecs unavailable or incompatible for this track. Using Direct Web Audio MediaRecorder.', 'info');
-      }
-    } else {
-      log('User selected Direct Web Audio MediaRecorder engine.', 'info');
-    }
-
-    // MediaRecorder fallback path
+    // Exclusively use Direct Web Audio MediaRecorder engine for maximum Safari & cross-browser compatibility
     return await exportWithMediaRecorder({
       canvas,
       ctx,
       renderer,
       audioBuffer,
+      exactDuration,
       fps,
       totalFrames,
       videoBitrate: targetVideoBitrate,
@@ -365,6 +311,7 @@ async function exportWithWebCodecs(params: {
   ctx: CanvasRenderingContext2D;
   renderer: DeterministicRenderer;
   audioBuffer: AudioBuffer;
+  exactDuration: number;
   fps: number;
   totalFrames: number;
   width: number;
@@ -380,6 +327,7 @@ async function exportWithWebCodecs(params: {
     ctx,
     renderer,
     audioBuffer,
+    exactDuration,
     fps,
     totalFrames,
     width,
@@ -437,7 +385,7 @@ async function exportWithWebCodecs(params: {
       numberOfChannels: numChannels,
       sampleRate: opusSampleRate,
     },
-    firstTimestampBehavior: 'strict',
+    firstTimestampBehavior: 'offset',
   });
 
   const videoEncoder = new VideoEncoder({
@@ -505,10 +453,26 @@ async function exportWithWebCodecs(params: {
     onProgress?.({ currentFrame: 0, totalFrames, percent: 2, stage: 'rendering' });
 
     // Resample audio to 48kHz for pristine Opus stream encoding
-    const leftChannel = resampleChannel(audioBuffer.getChannelData(0), audioBuffer.sampleRate, opusSampleRate);
-    const rightChannel = audioBuffer.numberOfChannels > 1
-      ? resampleChannel(audioBuffer.getChannelData(1), audioBuffer.sampleRate, opusSampleRate)
-      : leftChannel;
+    let leftRaw: Float32Array;
+    let rightRaw: Float32Array;
+    try {
+      leftRaw = audioBuffer.getChannelData(0);
+    } catch (_) {
+      leftRaw = new Float32Array(Math.max(1, audioBuffer.length));
+    }
+    try {
+      rightRaw = audioBuffer.numberOfChannels > 1 ? audioBuffer.getChannelData(1) : leftRaw;
+    } catch (_) {
+      rightRaw = leftRaw;
+    }
+
+    const rawLeftChannel = resampleChannel(leftRaw, audioBuffer.sampleRate, opusSampleRate);
+    const rawRightChannel = audioBuffer.numberOfChannels > 1
+      ? resampleChannel(rightRaw, audioBuffer.sampleRate, opusSampleRate)
+      : rawLeftChannel;
+    const maxRenderSamples = Math.min(rawLeftChannel.length, Math.ceil(exactDuration * opusSampleRate));
+    const leftChannel = rawLeftChannel.subarray(0, maxRenderSamples);
+    const rightChannel = rawRightChannel.subarray(0, maxRenderSamples);
     const totalSamples = leftChannel.length;
 
     // Check if audio has non-silent samples
@@ -519,7 +483,7 @@ async function exportWithWebCodecs(params: {
       if (val > maxAbsAudioSample) maxAbsAudioSample = val;
     }
     onLog?.(
-      `Audio track analysis: ${totalSamples} samples @ ${opusSampleRate}Hz, Duration: ${audioBuffer.duration.toFixed(2)}s, Initial Peak amplitude: ${maxAbsAudioSample.toFixed(3)}`,
+      `Audio track analysis: ${totalSamples} samples @ ${opusSampleRate}Hz, Duration: ${exactDuration.toFixed(2)}s, Initial Peak amplitude: ${maxAbsAudioSample.toFixed(3)}`,
       'info'
     );
 
@@ -529,9 +493,10 @@ async function exportWithWebCodecs(params: {
     const expectedAudioChunks = totalAudioChunks;
 
     const encodeAudioUpTo = (targetSeconds: number) => {
+      const clampedTarget = Math.min(exactDuration, targetSeconds);
       const targetChunkIndex = Math.min(
         totalAudioChunks,
-        Math.ceil((targetSeconds * opusSampleRate) / audioChunkSize)
+        Math.ceil((clampedTarget * opusSampleRate) / audioChunkSize)
       );
 
       while (nextAudioChunk < targetChunkIndex) {
@@ -543,11 +508,12 @@ async function exportWithWebCodecs(params: {
         const validFrames = endSample - startSample;
         if (validFrames <= 0) break;
 
-        // Interleaved stereo s16 buffer: L, R, L, R, ...
-        const interleavedData = new Int16Array(validFrames * numChannels);
+        // Allocate standard Opus frame size (960 frames = 20ms @ 48kHz)
+        // Zero-padding incomplete trailing frames prevents Opus codec rejection & encoder crashes
+        const interleavedData = new Int16Array(audioChunkSize * numChannels);
         for (let i = 0; i < validFrames; i++) {
-          const l = leftChannel[startSample + i];
-          const r = rightChannel[startSample + i];
+          const l = leftChannel[startSample + i] || 0;
+          const r = rightChannel[startSample + i] || 0;
           // f32 [-1.0, 1.0] -> s16 [-32768, 32767] with clipping
           interleavedData[i * 2] = Math.max(-32768, Math.min(32767, Math.round(l * 32767)));
           interleavedData[i * 2 + 1] = Math.max(-32768, Math.min(32767, Math.round(r * 32767)));
@@ -561,7 +527,7 @@ async function exportWithWebCodecs(params: {
           audioData = new AudioData({
             format: 's16',
             sampleRate: opusSampleRate,
-            numberOfFrames: validFrames,
+            numberOfFrames: audioChunkSize,
             numberOfChannels: numChannels,
             timestamp: audioTimestampUs,
             data: interleavedData,
@@ -577,7 +543,9 @@ async function exportWithWebCodecs(params: {
           onLog?.(`AudioEncoder.encode failed at chunk ${c}: ${encodeErr?.message || encodeErr}`, 'error');
           throw new Error(`AudioEncoder.encode failed: ${encodeErr?.message || encodeErr}`);
         } finally {
-          if (audioData) audioData.close();
+          if (audioData) {
+            try { audioData.close(); } catch (_) {}
+          }
         }
         nextAudioChunk++;
       }
@@ -613,12 +581,10 @@ async function exportWithWebCodecs(params: {
       while (videoEncoder.encodeQueueSize > ENCODER_QUEUE_THRESHOLD || audioEncoder.encodeQueueSize > ENCODER_QUEUE_THRESHOLD) {
         stallCount++;
         if (stallCount === 1) {
-          // Immediate warning when queue length exceeds threshold, signaling a potential stall
           console.warn(
             `[VideoExporter:WebCodecs] Encoder queue length exceeded threshold (${ENCODER_QUEUE_THRESHOLD}) at frame ${f}/${totalFrames} - potential encoder stall detected. VideoQueue=${videoEncoder.encodeQueueSize}, AudioQueue=${audioEncoder.encodeQueueSize}. Throttling loop to relieve encoder buffer.`
           );
         } else if (stallCount === 25) {
-          // ~100ms of consecutive backpressure
           console.warn(
             `[VideoExporter:WebCodecs] Persistent encoder backpressure detected at frame ${f}/${totalFrames} (100ms). VideoQueue=${videoEncoder.encodeQueueSize}, AudioQueue=${audioEncoder.encodeQueueSize}.`
           );
@@ -627,7 +593,6 @@ async function exportWithWebCodecs(params: {
             'warn'
           );
         } else if (stallCount === 250) {
-          // ~1000ms stall warning
           console.warn(
             `[VideoExporter:WebCodecs] Critical: Encoder queue stall lasting >1s at frame ${f}/${totalFrames}. VideoQueue=${videoEncoder.encodeQueueSize}, AudioQueue=${audioEncoder.encodeQueueSize}.`
           );
@@ -635,6 +600,8 @@ async function exportWithWebCodecs(params: {
             `[Warning] Encoder queue latency elevated at frame ${f}. Continuing pipeline drain...`,
             'warn'
           );
+        } else if (stallCount > 500) {
+          throw new Error('Hardware encoder queue stalled and failed to drain. Falling back to alternative renderer.');
         }
         await new Promise((r) => setTimeout(r, 4));
         if (encodingError) throw encodingError;
@@ -685,7 +652,7 @@ async function exportWithWebCodecs(params: {
     }
 
     // Flush all audio to completion
-    encodeAudioUpTo(audioBuffer.duration);
+    encodeAudioUpTo(exactDuration);
 
     onProgress?.({ currentFrame: totalFrames, totalFrames, percent: 96, stage: 'muxing' });
 
@@ -741,11 +708,29 @@ async function exportWithWebCodecs(params: {
 
     onProgress?.({ currentFrame: totalFrames, totalFrames, percent: 99, stage: 'muxing' });
 
-    // Finalize WebM muxer
-    muxer.finalize();
+    // Finalize WebM muxer with robust error handling and buffer validation
+    try {
+      onLog?.(
+        `Finalizing WebM container (${videoChunksEncoded} video frames, ${audioChunksEncoded} Opus audio frames)...`,
+        'info'
+      );
+      muxer.finalize();
+    } catch (finalizeErr: any) {
+      onLog?.(`Muxer finalization error: ${finalizeErr?.message || finalizeErr}`, 'error');
+      throw new Error(`WebM container finalization failed: ${finalizeErr?.message || finalizeErr}`);
+    }
 
-    const buffer = muxer.target.buffer;
-    const webmBlob = new Blob([buffer], { type: 'video/webm' });
+    let webmBlob: Blob;
+    try {
+      const buffer = muxer.target.buffer;
+      if (!buffer || buffer.byteLength === 0) {
+        throw new Error('Muxer target buffer is empty (0 bytes).');
+      }
+      webmBlob = new Blob([buffer], { type: 'video/webm' });
+    } catch (bufferErr: any) {
+      onLog?.(`Muxer buffer retrieval error: ${bufferErr?.message || bufferErr}`, 'error');
+      throw new Error(`Failed to extract WebM buffer: ${bufferErr?.message || bufferErr}`);
+    }
 
     onLog?.(
       `WebM successfully generated! Total size: ${(webmBlob.size / (1024 * 1024)).toFixed(2)} MB (${audioChunksEncoded} Opus audio chunks multiplexed)`,
@@ -771,6 +756,7 @@ async function exportWithMediaRecorder(params: {
   ctx: CanvasRenderingContext2D;
   renderer: DeterministicRenderer;
   audioBuffer: AudioBuffer;
+  exactDuration: number;
   fps: number;
   totalFrames: number;
   videoBitrate?: number;
@@ -782,6 +768,7 @@ async function exportWithMediaRecorder(params: {
     ctx,
     renderer,
     audioBuffer,
+    exactDuration,
     fps,
     totalFrames,
     videoBitrate = 3_800_000,
@@ -800,41 +787,24 @@ async function exportWithMediaRecorder(params: {
       audioBitrate: '192 kbps',
       sourceAudioChannels: audioBuffer.numberOfChannels,
       sourceSampleRate: `${audioBuffer.sampleRate} Hz`,
-      duration: `${audioBuffer.duration.toFixed(2)}s`,
+      duration: `${exactDuration.toFixed(2)}s`,
     }
   );
 
   onLog?.(
-    `[MediaRecorder Engine] Direct Web Audio Pipeline started (${canvas.width}x${canvas.height} @ ${fps}fps, ${(videoBitrate / 1000).toFixed(0)}kbps, Source: ${audioBuffer.sampleRate}Hz)`,
+    `[MediaRecorder Engine] Direct Web Audio Pipeline started (${canvas.width}x${canvas.height} @ ${fps}fps, ${(videoBitrate / 1000).toFixed(0)}kbps, Duration: ${exactDuration.toFixed(2)}s, Audio: ${audioBuffer.sampleRate}Hz)`,
     'info'
   );
 
   const dt = 1 / fps;
 
-  // Resample buffer to standard 48000Hz for native browser MediaStream stability
-  let targetAudioBuffer = audioBuffer;
-  const standardSampleRate = 48000;
-  if (audioBuffer.sampleRate !== standardSampleRate) {
-    try {
-      const numChannels = audioBuffer.numberOfChannels;
-      const offlineCtx = new OfflineAudioContext(
-        numChannels,
-        Math.ceil(audioBuffer.duration * standardSampleRate),
-        standardSampleRate
-      );
-      const bufferSource = offlineCtx.createBufferSource();
-      bufferSource.buffer = audioBuffer;
-      bufferSource.connect(offlineCtx.destination);
-      bufferSource.start(0);
-      targetAudioBuffer = await offlineCtx.startRendering();
-      onLog?.(`Audio buffer resampled to ${standardSampleRate}Hz for MediaRecorder stream harmony.`, 'info');
-    } catch (resampleErr) {
-      targetAudioBuffer = audioBuffer;
-      onLog?.(`Audio resampling skipped, using native sample rate: ${audioBuffer.sampleRate}Hz`, 'warn');
-    }
+  const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
+  let audioCtx: AudioContext;
+  try {
+    audioCtx = new AudioContextClass();
+  } catch (ctxErr: any) {
+    throw new Error(`Failed to create Web Audio context: ${ctxErr?.message || ctxErr}`);
   }
-
-  const audioCtx = new AudioContext({ sampleRate: targetAudioBuffer.sampleRate });
 
   if (audioCtx.state === 'suspended') {
     await audioCtx.resume().catch(() => {});
@@ -842,10 +812,14 @@ async function exportWithMediaRecorder(params: {
 
   const dest = audioCtx.createMediaStreamDestination();
   const source = audioCtx.createBufferSource();
-  source.buffer = targetAudioBuffer;
+  source.buffer = audioBuffer;
   source.connect(dest);
 
-  const canvasStream = canvas.captureStream(fps);
+  const canvasStream = canvas.captureStream ? canvas.captureStream(fps) : (canvas as any).mozCaptureStream?.(fps);
+  if (!canvasStream) {
+    throw new Error('Canvas captureStream is not supported in this browser.');
+  }
+
   const audioTracks = dest.stream.getAudioTracks();
 
   onLog?.(
@@ -859,19 +833,23 @@ async function exportWithMediaRecorder(params: {
   ]);
 
   const candidateTypes = [
+    'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+    'video/mp4;codecs=avc1',
+    'video/mp4',
     'video/webm;codecs=vp9,opus',
     'video/webm;codecs=vp8,opus',
     'video/webm;codecs=opus',
     'video/webm',
-    'video/mp4',
   ];
 
   let mimeType = '';
   for (const t of candidateTypes) {
-    if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(t)) {
-      mimeType = t;
-      break;
-    }
+    try {
+      if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(t)) {
+        mimeType = t;
+        break;
+      }
+    } catch (_) {}
   }
 
   console.log(`[VideoExporter] Active Engine: MediaRecorder (Direct Real-time Web Audio Destination)`);
@@ -883,8 +861,8 @@ async function exportWithMediaRecorder(params: {
     totalFrames,
     videoBitsPerSecond: videoBitrate,
     audioBitsPerSecond: 192_000,
-    audioSampleRate: targetAudioBuffer.sampleRate,
-    audioChannels: targetAudioBuffer.numberOfChannels,
+    audioSampleRate: audioBuffer.sampleRate,
+    audioChannels: audioBuffer.numberOfChannels,
   });
 
   onLog?.(`MediaRecorder selected container MIME type: "${mimeType || 'default'}"`, 'info');
@@ -922,18 +900,39 @@ async function exportWithMediaRecorder(params: {
     };
     recorder.onerror = (e: any) => {
       onLog?.(`MediaRecorder error: ${e?.error || e?.message || e}`, 'error');
-      reject(e?.error || new Error('MediaRecorder recording error'));
+      // Even on error, if we have recorded chunks, resolve with what we have
+      if (chunks.length > 0) {
+        const finalType = mimeType || recorder.mimeType || 'video/webm';
+        resolve(new Blob(chunks, { type: finalType }));
+      } else {
+        reject(e?.error || new Error('MediaRecorder recording error'));
+      }
     };
   });
 
   renderer.reset();
-  recorder.start(100);
-  source.start(0);
+  // Pre-render initial frame onto canvas
+  renderer.renderNextFrame(ctx);
 
-  const startTime = performance.now();
+  // Calibrate audio start time
+  const scheduleOffsetSec = 0.05;
+  const audioStartTime = audioCtx.currentTime + scheduleOffsetSec;
+  source.start(audioStartTime);
+  recorder.start(100);
+
+  const videoTrack = canvasStream.getVideoTracks()[0];
+  const startTimeMs = performance.now();
 
   for (let f = 0; f < totalFrames; f++) {
+    // Advance and render each visual frame
     renderer.renderNextFrame(ctx);
+
+    // Explicitly notify canvas stream to capture the freshly rendered frame
+    if (videoTrack && typeof (videoTrack as any).requestFrame === 'function') {
+      try {
+        (videoTrack as any).requestFrame();
+      } catch (_) {}
+    }
 
     if (f % 10 === 0 || f === totalFrames - 1) {
       onProgress?.({
@@ -944,21 +943,60 @@ async function exportWithMediaRecorder(params: {
       });
     }
 
-    const targetElapsed = (f + 1) * (dt * 1000);
-    const currentElapsed = performance.now() - startTime;
-    const wait = Math.max(0, targetElapsed - currentElapsed);
-    await new Promise((r) => setTimeout(r, wait));
+    // Precise real-time pacing aligned to FPS
+    const targetElapsedMs = (f + 1) * (dt * 1000);
+    const actualElapsedMs = performance.now() - startTimeMs;
+    const waitMs = Math.max(0, targetElapsedMs - actualElapsedMs);
+    if (waitMs > 0) {
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
   }
 
-  recorder.stop();
-  try {
-    source.stop();
-  } catch (e) {}
-  try {
-    audioCtx.close();
-  } catch (e) {}
+    onProgress?.({ currentFrame: totalFrames, totalFrames, percent: 97, stage: 'muxing' });
+    onLog?.('Stopping MediaRecorder and finalizing video stream...', 'info');
 
-  const finalBlob = await recordingPromise;
-  onProgress?.({ currentFrame: totalFrames, totalFrames, percent: 100, stage: 'complete' });
-  return finalBlob;
+    let finalBlob: Blob;
+    try {
+      // 1. Stop audio buffer playback
+      try {
+        source.stop();
+      } catch (_) {}
+
+      // 2. Request any buffered data before stopping
+      if (recorder.state === 'recording') {
+        try {
+          recorder.requestData();
+        } catch (_) {}
+      }
+
+      // 3. Stop recording
+      if (recorder.state === 'recording') {
+        recorder.stop();
+      }
+
+      // 4. Stop all MediaStream tracks to release hardware devices and signal EOS
+      try {
+        canvasStream.getTracks().forEach((t) => t.stop());
+        dest.stream.getTracks().forEach((t) => t.stop());
+        combinedStream.getTracks().forEach((t) => t.stop());
+      } catch (_) {}
+
+      // 5. Await recordingPromise with fallback timeout to prevent UI freezes
+      const timeoutFallback = new Promise<Blob>((resolve) => {
+        setTimeout(() => {
+          const finalType = mimeType || recorder.mimeType || 'video/webm';
+          onLog?.(`Finalizing ${chunks.length} recorded video chunks...`, 'info');
+          resolve(new Blob(chunks, { type: finalType }));
+        }, 1500);
+      });
+
+      finalBlob = await Promise.race([recordingPromise, timeoutFallback]);
+    } finally {
+      try {
+        await audioCtx.close();
+      } catch (e) {}
+    }
+
+    onProgress?.({ currentFrame: totalFrames, totalFrames, percent: 100, stage: 'complete' });
+    return finalBlob;
 }

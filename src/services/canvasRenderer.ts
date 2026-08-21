@@ -225,29 +225,32 @@ export function renderSimulationFrame(
 
   // Baseline ambient glows at symmetrical centers
   for (let b = 0; b < numBands; b++) {
-    const layout = BAND_CIRCLE_LAYOUTS[b];
-    const rgb = (colors && colors[b]) ? hexToRgb(colors[b]) : layout.rgb;
-    const act = activations[b];
+    const layout = BAND_CIRCLE_LAYOUTS[b] || BAND_CIRCLE_LAYOUTS[0];
+    const rgb = (colors && colors[b]) ? hexToRgb(colors[b]) : (layout ? layout.rgb : { r: 120, g: 120, b: 120 });
+    const act = Math.min(1.0, Math.max(0, activations[b] || 0));
     const centers = getBandCenters(width, height, b, pattern);
-    const baseRadius = Math.max(6, (14 + 32 * act) * scaleFactor);
+    const baseRadius = Math.max(2, (14 + 32 * act) * scaleFactor);
 
     for (let c = 0; c < centers.length; c++) {
       const center = centers[c];
-      ctx.beginPath();
-      ctx.arc(center.x, center.y, baseRadius * 1.5, 0, Math.PI * 2);
-      const bgGrad = ctx.createRadialGradient(
-        center.x,
-        center.y,
-        0,
-        center.x,
-        center.y,
-        baseRadius * 1.5
-      );
-      const alpha = 0.08 + act * 0.25;
-      bgGrad.addColorStop(0, `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${alpha})`);
-      bgGrad.addColorStop(1, `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 0)`);
-      ctx.fillStyle = bgGrad;
-      ctx.fill();
+      const cx = Number.isFinite(center.x) ? center.x : width * 0.5;
+      const cy = Number.isFinite(center.y) ? center.y : height * 0.5;
+      const glowR = Math.max(1, baseRadius * 1.5);
+
+      try {
+        ctx.beginPath();
+        ctx.arc(cx, cy, glowR, 0, Math.PI * 2);
+        const bgGrad = ctx.createRadialGradient(cx, cy, 0, cx, cy, glowR);
+        const alpha = Math.min(1.0, Math.max(0, 0.08 + act * 0.25));
+        bgGrad.addColorStop(0, `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${alpha})`);
+        bgGrad.addColorStop(1, `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 0)`);
+        ctx.fillStyle = bgGrad;
+        ctx.fill();
+      } catch (_) {
+        // Fallback solid fill if gradient creation fails on extreme canvas dimensions
+        ctx.fillStyle = `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 0.1)`;
+        ctx.fill();
+      }
     }
   }
 
@@ -257,7 +260,7 @@ export function renderSimulationFrame(
     let maxLifetime = 2.0;
     if (lifetimes) {
       for (let b = 0; b < lifetimes.length; b++) {
-        if (lifetimes[b] > maxLifetime) maxLifetime = lifetimes[b];
+        if (lifetimes[b] && lifetimes[b] > maxLifetime) maxLifetime = lifetimes[b];
       }
     }
 
@@ -283,51 +286,54 @@ export function renderSimulationFrame(
       const ev = events[i];
       if (ev.time > currentTime) break; // Break early since events are sorted
 
-      const bandIdx = ev.bandIndex;
-      const bandLifetime = (lifetimes && lifetimes[bandIdx] != null) ? lifetimes[bandIdx] : FREQUENCY_BANDS[bandIdx].lifetime;
+      const bandIdx = Math.max(0, Math.min(numBands - 1, ev.bandIndex));
+      const bandLifetime = (lifetimes && lifetimes[bandIdx] != null && lifetimes[bandIdx] > 0)
+        ? lifetimes[bandIdx]
+        : (FREQUENCY_BANDS[bandIdx]?.lifetime || 1.0);
       const age = currentTime - ev.time;
 
       if (age < 0 || age >= bandLifetime) continue;
 
-      const u = Math.min(1.0, age / bandLifetime);
-      const bandSpeed = (speeds && speeds[bandIdx] != null) ? speeds[bandIdx] : FREQUENCY_BANDS[bandIdx].speed;
+      const u = Math.min(1.0, Math.max(0, age / bandLifetime));
+      const bandSpeed = (speeds && speeds[bandIdx] != null) ? speeds[bandIdx] : (FREQUENCY_BANDS[bandIdx]?.speed || 150);
 
-      const layout = BAND_CIRCLE_LAYOUTS[bandIdx];
+      const layout = BAND_CIRCLE_LAYOUTS[bandIdx] || BAND_CIRCLE_LAYOUTS[0];
       const rgb = (colors && colors[bandIdx]) ? hexToRgb(colors[bandIdx]) : (layout ? layout.rgb : BAND_RGBS[bandIdx]);
-      const energy = bandEnergies ? bandEnergies[bandIdx] || 0.5 : 0.5;
+      const energy = (bandEnergies && bandEnergies[bandIdx] != null) ? Math.min(1, Math.max(0, bandEnergies[bandIdx])) : 0.5;
 
       const startRadius = (bandIdx === 0 ? 25 : 10) * scaleFactor;
-      const currentRadius = startRadius + (age * bandSpeed * scaleFactor);
+      const currentRadius = Math.max(1, startRadius + (age * bandSpeed * scaleFactor));
 
-      const fadeFactor = Math.pow(1 - u, 0.7);
-      const fillAlpha = Math.min(0.85, (0.35 + 0.45 * energy) * fadeFactor);
-      const strokeAlpha = Math.min(1.0, (0.55 + 0.45 * energy) * fadeFactor);
+      const fadeFactor = Math.pow(Math.max(0, 1 - u), 0.7);
+      const fillAlpha = Math.min(0.85, Math.max(0, (0.35 + 0.45 * energy) * fadeFactor));
+      const strokeAlpha = Math.min(1.0, Math.max(0, (0.55 + 0.45 * energy) * fadeFactor));
 
       const centers = getBandCenters(width, height, bandIdx, pattern);
 
       for (let c = 0; c < centers.length; c++) {
         const center = centers[c];
+        const cx = Number.isFinite(center.x) ? center.x : width * 0.5;
+        const cy = Number.isFinite(center.y) ? center.y : height * 0.5;
+        const safeR = Math.max(0.5, currentRadius);
+
+        try {
+          ctx.beginPath();
+          ctx.arc(cx, cy, safeR, 0, Math.PI * 2);
+          const fillGrad = ctx.createRadialGradient(cx, cy, 0, cx, cy, safeR);
+          fillGrad.addColorStop(0, `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${fillAlpha * 0.85})`);
+          fillGrad.addColorStop(0.7, `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${fillAlpha * 0.45})`);
+          fillGrad.addColorStop(1, `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 0)`);
+          ctx.fillStyle = fillGrad;
+          ctx.fill();
+        } catch (_) {
+          ctx.fillStyle = `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${fillAlpha * 0.3})`;
+          ctx.fill();
+        }
 
         ctx.beginPath();
-        ctx.arc(center.x, center.y, currentRadius, 0, Math.PI * 2);
-        const fillGrad = ctx.createRadialGradient(
-          center.x,
-          center.y,
-          0,
-          center.x,
-          center.y,
-          currentRadius
-        );
-        fillGrad.addColorStop(0, `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${fillAlpha * 0.85})`);
-        fillGrad.addColorStop(0.7, `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${fillAlpha * 0.45})`);
-        fillGrad.addColorStop(1, `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 0)`);
-        ctx.fillStyle = fillGrad;
-        ctx.fill();
-
-        ctx.beginPath();
-        ctx.arc(center.x, center.y, currentRadius, 0, Math.PI * 2);
+        ctx.arc(cx, cy, safeR, 0, Math.PI * 2);
         ctx.strokeStyle = `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${strokeAlpha})`;
-        ctx.lineWidth = Math.max(1.5, (3.2 * (1 - u * 0.5)) * scaleFactor);
+        ctx.lineWidth = Math.max(1.0, (3.2 * (1 - u * 0.5)) * scaleFactor);
         ctx.stroke();
       }
     }
@@ -335,23 +341,26 @@ export function renderSimulationFrame(
 
   // Draw crisp center anchor nodes
   for (let b = 0; b < numBands; b++) {
-    const layout = BAND_CIRCLE_LAYOUTS[b];
-    const rgb = (colors && colors[b]) ? hexToRgb(colors[b]) : layout.rgb;
-    const act = activations[b];
+    const layout = BAND_CIRCLE_LAYOUTS[b] || BAND_CIRCLE_LAYOUTS[0];
+    const rgb = (colors && colors[b]) ? hexToRgb(colors[b]) : (layout ? layout.rgb : { r: 120, g: 120, b: 120 });
+    const act = Math.min(1.0, Math.max(0, activations[b] || 0));
     const centers = getBandCenters(width, height, b, pattern);
-    const nodeRadius = Math.max(3, (4.5 + 4.5 * act) * scaleFactor);
+    const nodeRadius = Math.max(2, (4.5 + 4.5 * act) * scaleFactor);
 
     for (let c = 0; c < centers.length; c++) {
       const center = centers[c];
+      const cx = Number.isFinite(center.x) ? center.x : width * 0.5;
+      const cy = Number.isFinite(center.y) ? center.y : height * 0.5;
+
       ctx.beginPath();
-      ctx.arc(center.x, center.y, nodeRadius, 0, Math.PI * 2);
-      ctx.fillStyle = `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${0.8 + act * 0.2})`;
+      ctx.arc(cx, cy, nodeRadius, 0, Math.PI * 2);
+      ctx.fillStyle = `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${Math.min(1, 0.8 + act * 0.2)})`;
       ctx.fill();
 
       ctx.beginPath();
-      ctx.arc(center.x, center.y, nodeRadius + 2 * scaleFactor, 0, Math.PI * 2);
-      ctx.strokeStyle = `rgba(255, 255, 255, ${0.4 + act * 0.6})`;
-      ctx.lineWidth = 1.2 * scaleFactor;
+      ctx.arc(cx, cy, nodeRadius + 2 * scaleFactor, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(255, 255, 255, ${Math.min(1, 0.4 + act * 0.6)})`;
+      ctx.lineWidth = Math.max(0.5, 1.2 * scaleFactor);
       ctx.stroke();
     }
   }

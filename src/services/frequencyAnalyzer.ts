@@ -16,27 +16,32 @@ export async function analyzeAudioBuffer(
   customThresholds?: number[],
   onProgress?: (percent: number) => void
 ): Promise<BandAnalysisResult> {
-  const sampleRate = audioBuffer.sampleRate;
-  const numChannels = audioBuffer.numberOfChannels;
-  const totalSamples = audioBuffer.length;
+  const sampleRate = audioBuffer.sampleRate || 44100;
+  const numChannels = Math.max(1, audioBuffer.numberOfChannels || 1);
+  const totalSamples = Math.max(1, audioBuffer.length || 0);
 
   // 1. Mixdown to high-precision mono float array
   const mono = new Float32Array(totalSamples);
-  if (numChannels === 1) {
-    mono.set(audioBuffer.getChannelData(0));
-  } else {
-    for (let c = 0; c < numChannels; c++) {
-      const channelData = audioBuffer.getChannelData(c);
-      for (let i = 0; i < totalSamples; i++) {
-        mono[i] += channelData[i] / numChannels;
+  try {
+    if (numChannels === 1) {
+      mono.set(audioBuffer.getChannelData(0));
+    } else {
+      for (let c = 0; c < numChannels; c++) {
+        const channelData = audioBuffer.getChannelData(c);
+        for (let i = 0; i < totalSamples; i++) {
+          mono[i] += (channelData[i] || 0) / numChannels;
+        }
       }
     }
+  } catch (_) {
+    // If channelData access fails (e.g. detached buffer), fill with silence
+    mono.fill(0);
   }
 
   // 2. Adaptive FFT Configuration (Targeting ~60-120 frames per second for ultra-responsive visual detail)
   const fftSize = 2048;
-  const hopSize = Math.max(512, Math.floor(totalSamples / 12000));
-  const numFrames = Math.max(1, Math.floor((totalSamples - fftSize) / hopSize));
+  const hopSize = Math.max(256, Math.floor(totalSamples / 12000) || 512);
+  const numFrames = Math.max(1, Math.floor(Math.max(0, totalSamples - fftSize) / hopSize) + 1);
 
   const fft = new FFT(fftSize);
   const frameBuffer = new Float32Array(fftSize);
@@ -62,7 +67,11 @@ export async function analyzeAudioBuffer(
     const startSample = f * hopSize;
     times[f] = (startSample + fftSize / 2) / sampleRate;
 
-    frameBuffer.set(mono.subarray(startSample, startSample + fftSize));
+    frameBuffer.fill(0);
+    const sliceEnd = Math.min(totalSamples, startSample + fftSize);
+    if (startSample < totalSamples && sliceEnd > startSample) {
+      frameBuffer.set(mono.subarray(startSample, sliceEnd));
+    }
     fft.calculateMagnitudes(frameBuffer, magnitudes);
 
     for (let b = 0; b < FREQUENCY_BANDS.length; b++) {

@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { Upload, Music, Sparkles, AlertCircle, RefreshCw } from 'lucide-react';
+import { Upload, Music, Sparkles, AlertCircle, RefreshCw, HelpCircle } from 'lucide-react';
 import { decodeAudioFile, getAudioContext } from '../services/audioDecoder.ts';
 import { createDemoAudioBuffer } from '../services/sampleAudioGenerator.ts';
 
@@ -18,6 +18,7 @@ export const AudioUploader: React.FC<AudioUploaderProps> = ({
   const [isDragging, setIsDragging] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [statusText, setStatusText] = useState<string>('Reading audio file...');
+  const [lastFailedFile, setLastFailedFile] = useState<File | null>(null);
 
   const unlockAudioContext = () => {
     try {
@@ -25,25 +26,29 @@ export const AudioUploader: React.FC<AudioUploaderProps> = ({
       if (ctx && ctx.state === 'suspended') {
         ctx.resume().catch(() => {});
       }
-    } catch (e) {}
+    } catch (e) {
+      console.warn('AudioContext unlock warning:', e);
+    }
   };
 
   const handleFile = async (file: File) => {
     unlockAudioContext();
     setErrorMsg(null);
+    setLastFailedFile(null);
     onSetLoading(true);
-    setStatusText('Decoding audio file...');
+    setStatusText(`Decoding ${file.name}...`);
 
     try {
       const { buffer, audioUrl, name } = await decodeAudioFile(file);
-      setStatusText('Analyzing frequency spectrum...');
+      setStatusText('Analyzing 6 frequency bands...');
       await onAudioLoaded(buffer, audioUrl, name);
     } catch (err) {
-      console.error('Audio decoding error:', err);
+      console.error('[AudioUploader] Audio decoding error:', err);
+      setLastFailedFile(file);
       setErrorMsg(
         err instanceof Error
           ? err.message
-          : 'Failed to decode audio file. Please try another MP4, M4A, AAC, MP3, or WAV audio track.'
+          : 'Unable to decode this audio file. Please verify it is a valid, uncorrupted MP3, WAV, AAC, M4A, OGG, or FLAC track.'
       );
     } finally {
       onSetLoading(false);
@@ -73,6 +78,7 @@ export const AudioUploader: React.FC<AudioUploaderProps> = ({
   const handleLoadDemo = async (type: 'electronic' | 'rhythm') => {
     unlockAudioContext();
     setErrorMsg(null);
+    setLastFailedFile(null);
     onSetLoading(true);
     setStatusText('Synthesizing demo track...');
     try {
@@ -80,7 +86,7 @@ export const AudioUploader: React.FC<AudioUploaderProps> = ({
       setStatusText('Analyzing frequency spectrum...');
       await onAudioLoaded(demo.buffer, demo.audioUrl, demo.name);
     } catch (err) {
-      console.error('Demo audio generation error:', err);
+      console.error('[AudioUploader] Demo audio generation error:', err);
       setErrorMsg('Failed to generate demo audio.');
     } finally {
       onSetLoading(false);
@@ -103,7 +109,7 @@ export const AudioUploader: React.FC<AudioUploaderProps> = ({
         }}
         className={`w-full p-6 sm:p-10 border-2 border-dashed rounded-xl flex flex-col items-center justify-center cursor-pointer transition-all ${
           isDragging
-            ? 'border-indigo-500 bg-indigo-500/10'
+            ? 'border-indigo-500 bg-indigo-500/10 shadow-lg'
             : 'border-slate-700 hover:border-slate-500 bg-slate-900/60'
         }`}
       >
@@ -126,12 +132,12 @@ export const AudioUploader: React.FC<AudioUploaderProps> = ({
         </div>
 
         <p className="text-sm sm:text-base font-medium text-slate-200 text-center">
-          Click to upload or drag & drop MP4, M4A, AAC, MP3, or WAV audio
+          Click to upload or drag & drop MP3, WAV, M4A, AAC, or MP4 audio
         </p>
-        <p className="text-xs text-slate-400 mt-1">Supports MP4, M4A, AAC, MP3, WAV, OGG, FLAC & WebM</p>
+        <p className="text-xs text-slate-400 mt-1">Supports MP3, WAV, M4A, AAC, MP4, OGG, FLAC, and WebM</p>
 
         {isLoading && (
-          <div className="mt-4 flex items-center gap-2 text-xs sm:text-sm text-indigo-400 font-medium">
+          <div className="mt-4 flex items-center gap-2 text-xs sm:text-sm text-indigo-400 font-medium bg-slate-950/80 px-3 py-1.5 rounded-lg border border-indigo-500/30">
             <RefreshCw className="w-4 h-4 animate-spin text-indigo-400" />
             <span>{statusText || 'Decoding audio & analyzing frequency bands...'}</span>
           </div>
@@ -139,9 +145,31 @@ export const AudioUploader: React.FC<AudioUploaderProps> = ({
       </div>
 
       {errorMsg && (
-        <div id="audio-error-msg" className="p-3 bg-red-950/70 border border-red-800 rounded-lg text-xs text-red-300 flex items-center gap-2">
-          <AlertCircle className="w-4 h-4 shrink-0 text-red-400" />
-          <span>{errorMsg}</span>
+        <div id="audio-error-msg" className="p-3.5 bg-red-950/80 border border-red-800/80 rounded-xl text-xs text-red-200 flex flex-col gap-2 shadow-md">
+          <div className="flex items-start gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0 text-red-400 mt-0.5" />
+            <div className="flex-1">
+              <span className="font-semibold text-red-300">Audio Decoding Notice:</span>
+              <p className="mt-0.5 text-red-200 whitespace-pre-line leading-relaxed">{errorMsg}</p>
+            </div>
+          </div>
+          {lastFailedFile && (
+            <div className="flex items-center gap-2 pt-1 border-t border-red-800/40">
+              <button
+                type="button"
+                id="btn-retry-decode"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleFile(lastFailedFile);
+                }}
+                className="px-2.5 py-1 bg-red-900/60 hover:bg-red-800 text-red-100 rounded-md text-[11px] font-medium border border-red-700/50 flex items-center gap-1 cursor-pointer transition-colors"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>Retry Decoding</span>
+              </button>
+              <span className="text-[11px] text-red-300/80">or try a built-in demo track below</span>
+            </div>
+          )}
         </div>
       )}
 
@@ -175,3 +203,4 @@ export const AudioUploader: React.FC<AudioUploaderProps> = ({
     </div>
   );
 };
+

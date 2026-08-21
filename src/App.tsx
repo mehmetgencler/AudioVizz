@@ -81,6 +81,7 @@ export default function App() {
   // Audio element ref for live synchronized preview
   const audioElementRef = useRef<HTMLAudioElement | null>(null);
   const animFrameRef = useRef<number | null>(null);
+  const previousAudioUrlRef = useRef<string | null>(null);
 
   // Compute trigger decays based on timestamp, events, and lifetimes
   const calculateFrameAudioState = useCallback(
@@ -151,6 +152,14 @@ export default function App() {
   // Handle audio loaded
   const handleAudioLoaded = useCallback(
     async (buffer: AudioBuffer, url: string, name: string) => {
+      // Safely revoke previous object URL to free iOS Safari memory
+      if (previousAudioUrlRef.current && previousAudioUrlRef.current.startsWith('blob:')) {
+        try {
+          URL.revokeObjectURL(previousAudioUrlRef.current);
+        } catch (_) {}
+      }
+      previousAudioUrlRef.current = url;
+
       setAudioBuffer(buffer);
       setAudioUrl(url);
       setAudioName(name);

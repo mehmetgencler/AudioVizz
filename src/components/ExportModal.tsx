@@ -1,6 +1,21 @@
 import React, { useState } from 'react';
-import { X, Film, CheckCircle2, Download, RefreshCw, AlertCircle, HardDrive, Smartphone, Zap, Volume2, Terminal, ChevronDown, ChevronUp } from 'lucide-react';
-import { exportPhysicsVideoMP4, ExportProgress, QualityPreset, ExportEngine } from '../services/videoExporter.ts';
+import {
+  X,
+  Film,
+  CheckCircle2,
+  Download,
+  RefreshCw,
+  AlertCircle,
+  HardDrive,
+  Zap,
+  Terminal,
+  ChevronDown,
+  ChevronUp,
+  Play,
+  Sparkles,
+  ArrowRight,
+} from 'lucide-react';
+import { exportPhysicsVideoMP4, ExportProgress } from '../services/videoExporter.ts';
 import { SpawnEvent, SymmetryPattern } from '../types/physics.ts';
 
 interface ExportModalProps {
@@ -39,18 +54,15 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   onClose,
   onStopPlayback,
 }) => {
-  const [quality, setQuality] = useState<QualityPreset>('standard');
-  const [resolution, setResolution] = useState<'1080p' | '720p' | '480p'>('720p');
-  const [fps, setFps] = useState<number>(60);
-  const [engine, setEngine] = useState<ExportEngine>('auto');
   const [isExporting, setIsExporting] = useState(false);
+  const [exportMode, setExportMode] = useState<'preview' | 'full'>('preview');
   const [progress, setProgress] = useState<ExportProgress | null>(null);
   const [videoBlobUrl, setVideoBlobUrl] = useState<string | null>(null);
   const [generatedBlob, setGeneratedBlob] = useState<Blob | null>(null);
   const [generatedFileSize, setGeneratedFileSize] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>([]);
-  const [showLogs, setShowLogs] = useState(true);
+  const [showLogs, setShowLogs] = useState(false);
 
   // Automatically pause live playback when export modal opens
   React.useEffect(() => {
@@ -61,21 +73,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
   if (!isOpen || !audioBuffer) return null;
 
-  // Calculate live estimated file size
-  const estVideoBitrate = quality === 'small' ? 1_500_000 : quality === 'high' ? 7_500_000 : 3_800_000;
-  const estAudioBitrate = 192_000;
-  const estTotalBytes = (audioBuffer.duration * (estVideoBitrate + estAudioBitrate)) / 8;
-  const estMB = (estTotalBytes / (1024 * 1024)).toFixed(1);
-
-  const handleQualityChange = (q: QualityPreset) => {
-    setQuality(q);
-    if (q === 'small') {
-      setFps(30);
-      if (resolution === '1080p') setResolution('720p');
-    } else if (q === 'high') {
-      setFps(60);
-    }
-  };
+  // Ultra-fast compact profile calculations (720p @ 30 FPS, ~1.3 Mbps video, 128 kbps Opus)
+  const estVideoBitrate = 1_300_000;
+  const estAudioBitrate = 128_000;
+  const totalBitrate = estVideoBitrate + estAudioBitrate;
+  const estFullMB = ((audioBuffer.duration * totalBitrate) / (8 * 1024 * 1024)).toFixed(1);
+  const previewDuration = Math.min(10, audioBuffer.duration);
+  const estPreviewMB = ((previewDuration * totalBitrate) / (8 * 1024 * 1024)).toFixed(1);
+  const isAudioShort = audioBuffer.duration <= 10;
 
   const addLog = (text: string, type: 'info' | 'warn' | 'error' | 'success' = 'info') => {
     const now = new Date();
@@ -83,8 +88,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     setLogs((prev) => [...prev, { id: Date.now() + Math.random(), time: timeStr, text, type }]);
   };
 
-  const handleStartExport = async () => {
+  const handleStartExport = async (mode: 'preview' | 'full') => {
     onStopPlayback?.();
+    setExportMode(mode);
     setIsExporting(true);
     setErrorMessage(null);
     setVideoBlobUrl(null);
@@ -93,15 +99,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     setLogs([]);
     setProgress({ currentFrame: 0, totalFrames: 100, percent: 0, stage: 'rendering' });
 
-    let width = 1280;
-    let height = 720;
-    if (resolution === '1080p') {
-      width = 1920;
-      height = 1080;
-    } else if (resolution === '480p') {
-      width = 852;
-      height = 480;
-    }
+    // Locked to fastest 720p @ 30fps for minimal render latency and compact file output
+    const width = 1280;
+    const height = 720;
+    const fps = 30;
+    const durationLimit = mode === 'preview' ? 10 : undefined;
 
     try {
       const blob = await exportPhysicsVideoMP4({
@@ -110,8 +112,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         fps,
         width,
         height,
-        quality,
-        engine,
+        quality: 'small',
+        engine: 'auto',
+        videoBitrate: estVideoBitrate,
+        audioBitrate: estAudioBitrate,
+        durationLimit,
         lifetimes,
         pattern,
         colors,
@@ -142,10 +147,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     const a = document.createElement('a');
     a.href = videoBlobUrl;
     const safeName = audioName.replace(/\.[^/.]+$/, '');
-    const qualitySuffix = quality === 'small' ? '_compact' : quality === 'high' ? '_hd' : '';
     const isMp4 = generatedBlob?.type?.includes('mp4') || false;
     const ext = isMp4 ? 'mp4' : 'webm';
-    a.download = `${safeName}${qualitySuffix}_visualizer.${ext}`;
+    const tag = exportMode === 'preview' ? '_10s_preview' : '_visualizer_fast';
+    a.download = `${safeName}${tag}.${ext}`;
     document.body.appendChild(a);
     a.click();
     setTimeout(() => {
@@ -160,19 +165,19 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     >
       <div
         id="export-modal-dialog"
-        className="bg-slate-900 border border-slate-800 rounded-2xl max-w-xl w-full max-h-[92vh] overflow-y-auto p-4 sm:p-6 shadow-2xl flex flex-col gap-4 sm:gap-5 text-slate-200"
+        className="bg-slate-900 border border-slate-800 rounded-2xl max-w-lg w-full max-h-[92vh] overflow-y-auto p-4 sm:p-6 shadow-2xl flex flex-col gap-4 sm:gap-5 text-slate-200"
       >
         {/* Header */}
         <div className="flex items-center justify-between border-b border-slate-800 pb-3">
           <div className="flex items-center gap-2">
-            <Film className="w-5 h-5 text-emerald-400" />
-            <h2 className="text-base font-semibold text-white">Export Video with Audio Track</h2>
+            <Zap className="w-5 h-5 text-emerald-400" />
+            <h2 className="text-base font-semibold text-white">Fast Export (Small File)</h2>
           </div>
           {!isExporting && (
             <button
               id="btn-close-export-modal"
               onClick={onClose}
-              className="p-1 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-slate-200"
+              className="p-1 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-slate-200 cursor-pointer"
             >
               <X className="w-5 h-5" />
             </button>
@@ -182,170 +187,30 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         {/* Configuration screen */}
         {!videoBlobUrl && !isExporting && (
           <div className="flex flex-col gap-4">
-            <p className="text-xs text-slate-400">
-              Renders a standalone video of the visualizer synchronized with your full audio track.
-            </p>
-
-            {/* Quality & File Size Profiles */}
-            <div className="flex flex-col gap-1.5">
-              <label className="text-xs font-medium text-slate-300 flex items-center justify-between">
-                <span>File Size / Compression Profile</span>
-                <span className="text-[11px] text-emerald-400 font-mono font-normal">Est. ~{estMB} MB</span>
-              </label>
-              <div className="grid grid-cols-3 gap-2">
-                <button
-                  type="button"
-                  id="btn-quality-small"
-                  onClick={() => handleQualityChange('small')}
-                  className={`py-2 px-2.5 rounded-lg border text-xs font-medium flex flex-col items-center gap-1 transition-all ${
-                    quality === 'small'
-                      ? 'bg-emerald-600 border-emerald-500 text-white shadow-sm ring-1 ring-emerald-400/30'
-                      : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
-                  }`}
-                >
-                  <div className="flex items-center gap-1 font-semibold">
-                    <Smartphone className="w-3.5 h-3.5" />
-                    <span>Small File</span>
-                  </div>
-                  <span className="text-[10px] opacity-80">~75% Smaller</span>
-                </button>
-
-                <button
-                  type="button"
-                  id="btn-quality-standard"
-                  onClick={() => handleQualityChange('standard')}
-                  className={`py-2 px-2.5 rounded-lg border text-xs font-medium flex flex-col items-center gap-1 transition-all ${
-                    quality === 'standard'
-                      ? 'bg-indigo-600 border-indigo-500 text-white shadow-sm ring-1 ring-indigo-400/30'
-                      : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
-                  }`}
-                >
-                  <span className="font-semibold">Standard</span>
-                  <span className="text-[10px] opacity-80">Balanced</span>
-                </button>
-
-                <button
-                  type="button"
-                  id="btn-quality-high"
-                  onClick={() => handleQualityChange('high')}
-                  className={`py-2 px-2.5 rounded-lg border text-xs font-medium flex flex-col items-center gap-1 transition-all ${
-                    quality === 'high'
-                      ? 'bg-indigo-600 border-indigo-500 text-white shadow-sm ring-1 ring-indigo-400/30'
-                      : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
-                  }`}
-                >
-                  <span className="font-semibold">High Quality</span>
-                  <span className="text-[10px] opacity-80">Max Bitrate</span>
-                </button>
+            {/* Speed & Compact Specs Callout */}
+            <div className="bg-emerald-950/40 border border-emerald-800/60 rounded-xl p-3.5 flex flex-col gap-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-emerald-300 flex items-center gap-1.5">
+                  <Zap className="w-4 h-4 text-emerald-400" />
+                  Fastest Output Profile
+                </span>
+                <span className="text-[11px] font-mono text-emerald-400 bg-emerald-900/60 px-2 py-0.5 rounded border border-emerald-700/50">
+                  ~{estFullMB} MB (~75% Smaller)
+                </span>
               </div>
-            </div>
-
-            {/* Video Resolution */}
-            <div className="flex flex-col gap-1.5">
-              <label className="text-xs font-medium text-slate-300">Resolution</label>
-              <div className="grid grid-cols-3 gap-2">
-                <button
-                  type="button"
-                  id="btn-res-480p"
-                  onClick={() => setResolution('480p')}
-                  className={`py-2 px-2 rounded-lg border text-xs font-medium transition-all ${
-                    resolution === '480p'
-                      ? 'bg-indigo-600 border-indigo-500 text-white'
-                      : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
-                  }`}
-                >
-                  480p SD
-                </button>
-                <button
-                  type="button"
-                  id="btn-res-720p"
-                  onClick={() => setResolution('720p')}
-                  className={`py-2 px-2 rounded-lg border text-xs font-medium transition-all ${
-                    resolution === '720p'
-                      ? 'bg-indigo-600 border-indigo-500 text-white'
-                      : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
-                  }`}
-                >
-                  720p HD (Default)
-                </button>
-                <button
-                  type="button"
-                  id="btn-res-1080p"
-                  onClick={() => setResolution('1080p')}
-                  className={`py-2 px-2 rounded-lg border text-xs font-medium transition-all ${
-                    resolution === '1080p'
-                      ? 'bg-indigo-600 border-indigo-500 text-white'
-                      : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
-                  }`}
-                >
-                  1080p Full HD
-                </button>
-              </div>
-            </div>
-
-            {/* Frame Rate */}
-            <div className="flex flex-col gap-1.5">
-              <label className="text-xs font-medium text-slate-300">Frame Rate</label>
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  id="btn-fps-30"
-                  onClick={() => setFps(30)}
-                  className={`py-2 px-3 rounded-lg border text-xs font-medium transition-all ${
-                    fps === 30
-                      ? 'bg-indigo-600 border-indigo-500 text-white'
-                      : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
-                  }`}
-                >
-                  30 FPS (Small Size & Fast)
-                </button>
-                <button
-                  type="button"
-                  id="btn-fps-60"
-                  onClick={() => setFps(60)}
-                  className={`py-2 px-3 rounded-lg border text-xs font-medium transition-all ${
-                    fps === 60
-                      ? 'bg-indigo-600 border-indigo-500 text-white'
-                      : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
-                  }`}
-                >
-                  60 FPS (Ultra Smooth)
-                </button>
-              </div>
-            </div>
-
-            {/* Render Engine Selector */}
-            <div className="flex flex-col gap-1.5">
-              <label className="text-xs font-medium text-slate-300 flex items-center justify-between">
-                <span>Audio/Video Pipeline Engine</span>
-              </label>
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  id="btn-engine-auto"
-                  onClick={() => setEngine('auto')}
-                  className={`py-2 px-3 rounded-lg border text-xs font-medium flex items-center justify-center gap-1.5 transition-all ${
-                    engine === 'auto'
-                      ? 'bg-emerald-600 border-emerald-500 text-white shadow-sm'
-                      : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
-                  }`}
-                >
-                  <Zap className="w-3.5 h-3.5" />
-                  <span>High-Speed WebM (VP9 + Opus)</span>
-                </button>
-                <button
-                  type="button"
-                  id="btn-engine-recorder"
-                  onClick={() => setEngine('recorder')}
-                  className={`py-2 px-3 rounded-lg border text-xs font-medium flex items-center justify-center gap-1.5 transition-all ${
-                    engine === 'recorder'
-                      ? 'bg-emerald-600 border-emerald-500 text-white shadow-sm'
-                      : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
-                  }`}
-                >
-                  <Volume2 className="w-3.5 h-3.5" />
-                  <span>Direct Web Audio Master</span>
-                </button>
+              <div className="grid grid-cols-3 gap-2 pt-1 text-center text-[11px]">
+                <div className="bg-slate-900/80 rounded-lg p-2 border border-slate-800">
+                  <div className="text-slate-400 text-[10px]">Resolution</div>
+                  <div className="font-semibold text-slate-200">720p HD</div>
+                </div>
+                <div className="bg-slate-900/80 rounded-lg p-2 border border-slate-800">
+                  <div className="text-slate-400 text-[10px]">Frame Rate</div>
+                  <div className="font-semibold text-slate-200">30 FPS Fast</div>
+                </div>
+                <div className="bg-slate-900/80 rounded-lg p-2 border border-slate-800">
+                  <div className="text-slate-400 text-[10px]">Audio Track</div>
+                  <div className="font-semibold text-slate-200">Direct Web Audio</div>
+                </div>
               </div>
             </div>
 
@@ -353,7 +218,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             <div className="bg-slate-950/80 p-3 rounded-lg border border-slate-800 text-xs flex flex-wrap justify-between items-center gap-2 text-slate-400">
               <div className="flex items-center gap-2">
                 <HardDrive className="w-3.5 h-3.5 text-emerald-400" />
-                <span>Estimated Size: <strong className="text-emerald-300 font-mono">~{estMB} MB</strong></span>
+                <span>
+                  Est. Full File: <strong className="text-emerald-300 font-mono">~{estFullMB} MB</strong> (10s test: ~{estPreviewMB} MB)
+                </span>
               </div>
               <div className="text-right">
                 <span>Duration: <strong className="text-slate-200">{audioBuffer.duration.toFixed(1)}s</strong></span>
@@ -367,14 +234,51 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               </div>
             )}
 
-            <button
-              id="btn-start-render"
-              onClick={handleStartExport}
-              className="w-full py-3 bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white font-semibold text-sm rounded-xl flex items-center justify-center gap-2 transition-colors shadow-lg cursor-pointer"
-            >
-              <Film className="w-4 h-4" />
-              <span>Start Rendering Video</span>
-            </button>
+            {/* Action Buttons: 10s Preview and Full Render */}
+            <div className="flex flex-col gap-2.5 pt-1">
+              {!isAudioShort && (
+                <button
+                  id="btn-start-preview-10s"
+                  onClick={() => handleStartExport('preview')}
+                  className="w-full py-3 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-semibold text-sm rounded-xl flex items-center justify-between px-4 transition-all shadow-lg cursor-pointer border border-emerald-400/30 group"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <div className="w-7 h-7 rounded-lg bg-white/10 flex items-center justify-center">
+                      <Play className="w-4 h-4 text-emerald-100 fill-emerald-100" />
+                    </div>
+                    <div className="text-left">
+                      <div className="font-semibold text-white flex items-center gap-1.5">
+                        <span>Render 10s Fast Preview</span>
+                        <span className="bg-emerald-400/30 text-[10px] font-normal px-1.5 py-0.2 rounded text-emerald-100 uppercase tracking-wide">
+                          Instant Check
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-emerald-100 font-normal">
+                        Ultra-fast ~1-2s render to verify animation & audio sync
+                      </div>
+                    </div>
+                  </div>
+                  <ArrowRight className="w-4 h-4 text-emerald-100 group-hover:translate-x-1 transition-transform" />
+                </button>
+              )}
+
+              <button
+                id="btn-start-full-render"
+                onClick={() => handleStartExport('full')}
+                className={`w-full py-3 ${
+                  isAudioShort
+                    ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                    : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700'
+                } font-semibold text-sm rounded-xl flex items-center justify-center gap-2 transition-colors shadow-md cursor-pointer`}
+              >
+                <Film className="w-4 h-4 text-emerald-400" />
+                <span>
+                  {isAudioShort
+                    ? `Render Fast Video (${audioBuffer.duration.toFixed(1)}s)`
+                    : `Render Full Video (${audioBuffer.duration.toFixed(1)}s)`}
+                </span>
+              </button>
+            </div>
           </div>
         )}
 
@@ -384,7 +288,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             <div className="flex items-center justify-between text-xs">
               <span className="text-slate-300 capitalize font-medium flex items-center gap-2">
                 <RefreshCw className="w-3.5 h-3.5 animate-spin text-emerald-400" />
-                Stage: {progress.stage}...
+                <span>
+                  {exportMode === 'preview' ? 'Rendering 10s Fast Preview' : 'Rendering Full Video'} ({progress.stage})...
+                </span>
               </span>
               <span className="font-mono text-emerald-400 font-bold">{progress.percent}%</span>
             </div>
@@ -392,20 +298,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             {/* Progress Bar */}
             <div className="w-full h-3 bg-slate-950 rounded-full overflow-hidden border border-slate-800">
               <div
-                className="h-full bg-emerald-500 transition-all duration-150"
+                className="h-full bg-gradient-to-r from-emerald-500 to-teal-400 transition-all duration-150"
                 style={{ width: `${progress.percent}%` }}
               />
             </div>
 
             <div className="flex justify-between text-[11px] text-slate-400 font-mono">
               <span>Frame {progress.currentFrame} / {progress.totalFrames}</span>
-              <span>Deterministic audio-visual rendering</span>
-            </div>
-
-            {/* Background & Screen Lock Protection Badge */}
-            <div className="bg-slate-950/70 border border-emerald-900/40 rounded-lg p-2.5 flex items-center gap-2 text-[11px] text-emerald-400/90">
-              <div className="w-2 h-2 rounded-full bg-emerald-400 animate-ping shrink-0" />
-              <span>Screen Wake Lock & Background Audio Channel Active</span>
+              <span>Fast 30 FPS Output</span>
             </div>
           </div>
         )}
@@ -413,48 +313,106 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         {/* Video completed view */}
         {videoBlobUrl && (
           <div className="flex flex-col gap-4">
-            <div className="flex items-center justify-between text-xs text-emerald-400 font-medium bg-emerald-950/60 border border-emerald-800/80 p-2.5 rounded-lg">
-              <div className="flex items-center gap-2">
-                <CheckCircle2 className="w-4 h-4 shrink-0" />
-                <span>Video generated with synchronized audio!</span>
+            {exportMode === 'preview' ? (
+              <div className="bg-gradient-to-r from-emerald-950/80 to-teal-950/80 border border-emerald-700/60 p-3.5 rounded-xl flex flex-col gap-1.5">
+                <div className="flex items-center justify-between text-xs font-semibold text-emerald-300">
+                  <div className="flex items-center gap-2">
+                    <Sparkles className="w-4 h-4 text-emerald-400" />
+                    <span>10-Second Fast Preview Ready!</span>
+                  </div>
+                  {generatedFileSize && (
+                    <span className="font-mono text-emerald-200 bg-emerald-900/70 px-2 py-0.5 rounded border border-emerald-600/40 text-[11px]">
+                      {generatedFileSize}
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-300 leading-relaxed">
+                  Playback sample below to check audio sync. Click <strong>Render Full Video</strong> to generate the complete track.
+                </p>
               </div>
-              {generatedFileSize && (
-                <span className="font-mono text-emerald-300 font-bold bg-emerald-900/60 px-2 py-0.5 rounded border border-emerald-700/50">
-                  {generatedFileSize}
-                </span>
-              )}
-            </div>
+            ) : (
+              <div className="flex items-center justify-between text-xs text-emerald-400 font-medium bg-emerald-950/60 border border-emerald-800/80 p-2.5 rounded-lg">
+                <div className="flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>Video rendered successfully with synchronized audio!</span>
+                </div>
+                {generatedFileSize && (
+                  <span className="font-mono text-emerald-300 font-bold bg-emerald-900/60 px-2 py-0.5 rounded border border-emerald-700/50">
+                    {generatedFileSize}
+                  </span>
+                )}
+              </div>
+            )}
 
-            <div className="rounded-xl overflow-hidden border border-slate-800 bg-black aspect-video">
+            <div className="rounded-xl overflow-hidden border border-slate-800 bg-black aspect-video relative group">
               <video
+                key={videoBlobUrl}
                 src={videoBlobUrl}
                 controls
+                playsInline
                 autoPlay
                 className="w-full h-full object-contain"
               />
+              {exportMode === 'preview' && (
+                <div className="absolute top-2.5 left-2.5 bg-black/70 backdrop-blur-md border border-white/10 px-2 py-1 rounded-md text-[10px] font-mono text-emerald-300 flex items-center gap-1.5 pointer-events-none">
+                  <span className="w-2 h-2 rounded-full bg-emerald-400" />
+                  <span>10s Fast Sample</span>
+                </div>
+              )}
             </div>
 
-            <div className="flex gap-2">
-              <button
-                id="btn-download-video"
-                onClick={handleDownload}
-                className="flex-1 py-3 bg-emerald-600 hover:bg-emerald-500 text-white font-medium text-sm rounded-xl flex items-center justify-center gap-2 transition-colors shadow-lg cursor-pointer"
-              >
-                <Download className="w-4 h-4" />
-                <span>Download Video ({generatedFileSize || 'Video'})</span>
-              </button>
-              <button
-                id="btn-export-again"
-                onClick={() => setVideoBlobUrl(null)}
-                className="px-4 py-3 bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium text-sm rounded-xl transition-colors border border-slate-700 cursor-pointer"
-              >
-                Render Again
-              </button>
-            </div>
+            {exportMode === 'preview' ? (
+              <div className="flex flex-col gap-2">
+                <button
+                  id="btn-approve-full-render"
+                  onClick={() => handleStartExport('full')}
+                  className="w-full py-3.5 bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white font-semibold text-sm rounded-xl flex items-center justify-center gap-2 transition-all shadow-lg cursor-pointer border border-emerald-400/40"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>Render Full Video ({audioBuffer.duration.toFixed(1)}s)</span>
+                </button>
+
+                <div className="flex gap-2">
+                  <button
+                    id="btn-download-preview"
+                    onClick={handleDownload}
+                    className="flex-1 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium text-xs rounded-xl flex items-center justify-center gap-1.5 transition-colors border border-slate-700 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Download 10s Clip</span>
+                  </button>
+                  <button
+                    id="btn-render-again"
+                    onClick={() => setVideoBlobUrl(null)}
+                    className="flex-1 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium text-xs rounded-xl flex items-center justify-center gap-1.5 transition-colors border border-slate-700 cursor-pointer"
+                  >
+                    <span>Back to Export</span>
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex gap-2">
+                <button
+                  id="btn-download-video"
+                  onClick={handleDownload}
+                  className="flex-1 py-3 bg-emerald-600 hover:bg-emerald-500 text-white font-medium text-sm rounded-xl flex items-center justify-center gap-2 transition-colors shadow-lg cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>Download Video ({generatedFileSize || 'Video'})</span>
+                </button>
+                <button
+                  id="btn-export-again"
+                  onClick={() => setVideoBlobUrl(null)}
+                  className="px-4 py-3 bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium text-sm rounded-xl transition-colors border border-slate-700 cursor-pointer"
+                >
+                  Render Again
+                </button>
+              </div>
+            )}
           </div>
         )}
 
-        {/* Live Encoding & Audio Diagnostics Log Console */}
+        {/* Diagnostics Log Console (Collapsible) */}
         {logs.length > 0 && (
           <div className="border border-slate-800 rounded-xl bg-slate-950 overflow-hidden flex flex-col">
             <button
@@ -465,13 +423,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             >
               <div className="flex items-center gap-2">
                 <Terminal className="w-3.5 h-3.5 text-emerald-400" />
-                <span>Live Encoding & Audio Pipeline Log ({logs.length} events)</span>
+                <span>Encoding Log ({logs.length} events)</span>
               </div>
               {showLogs ? <ChevronUp className="w-3.5 h-3.5 text-slate-400" /> : <ChevronDown className="w-3.5 h-3.5 text-slate-400" />}
             </button>
 
             {showLogs && (
-              <div className="p-3 max-h-44 overflow-y-auto font-mono text-[11px] flex flex-col gap-1 select-text">
+              <div className="p-3 max-h-36 overflow-y-auto font-mono text-[11px] flex flex-col gap-1 select-text">
                 {logs.map((log) => (
                   <div
                     key={log.id}
@@ -497,3 +455,4 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     </div>
   );
 };
+
